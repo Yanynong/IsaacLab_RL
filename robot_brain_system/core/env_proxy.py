@@ -118,6 +118,12 @@ class EnvProxy:
         self._last_buffer_clear_time = time.time()
         self._store_images = store_images
 
+        # Current skill name for metadata in bare tensor actions
+        self._current_skill_name: Optional[str] = None
+        
+        # Last step info for success_item checking after initialization
+        self._last_step_info: Dict[str, Any] = {}
+
         # 新增：场景模式与基准位姿缓存
         self.scene_mode = scene_mode
         self._box_init_pose = None  # tuple(pos, quat)
@@ -218,20 +224,16 @@ class EnvProxy:
         self._scene_cache_valid = False
         return True
 
-    def reset_box_and_spanner(
-        self, mode: str = "normal", snapshot_path: str | None = None
-    ):
-        """Reset box and spanner placement.
+    def reset_box(self, mode: str = "normal", snapshot_path: str | None = None):
+        """Reset box placement.
 
         mode:
-            - "normal": place box at canonical pose, spanner inside box; heavy box back to its default (far) pose.
-            - "far": move box+spanner far away to emulate missing box scenario; heavy box remains at its default.
+            - "normal": place box at canonical pose.
+            - "far": move box far away.
         """
 
         scene = self.scene
         box = scene["box"]
-        spanner = scene["spanner"]
-        heavy_box = scene["heavy_box"] if "heavy_box" in scene.keys() else None
         env_ids = torch.tensor([0], device=self.device)
 
         if mode == "normal":
@@ -241,41 +243,11 @@ class EnvProxy:
                 torch.zeros(1, 6, device=self.device), env_ids
             )
 
-            # if heavy_box is not None and self._heavy_init_pose is not None:
-            #     heavy_box.write_root_pose_to_sim(
-            #         torch.cat(self._heavy_init_pose, dim=-1), env_ids
-            #     )
-            #     heavy_box.write_root_velocity_to_sim(
-            #         torch.zeros(1, 6, device=self.device), env_ids
-            #     )
-
-            # spanner.write_root_pose_to_sim(
-            #     torch.cat(self._spanner_init_pose, dim=-1), env_ids
-            # )
-            # spanner.write_root_velocity_to_sim(
-            #     torch.zeros(1, 6, device=self.device), env_ids
-            # )
-
         elif mode == "far":
             box.write_root_pose_to_sim(torch.cat(self._box_far_pose, dim=-1), env_ids)
             box.write_root_velocity_to_sim(
                 torch.zeros(1, 6, device=self.device), env_ids
             )
-
-            # if heavy_box is not None and self._heavy_init_pose is not None:
-            #     heavy_box.write_root_pose_to_sim(
-            #         torch.cat(self._heavy_init_pose, dim=-1), env_ids
-            #     )
-            #     heavy_box.write_root_velocity_to_sim(
-            #         torch.zeros(1, 6, device=self.device), env_ids
-            #     )
-
-            # spanner.write_root_pose_to_sim(
-            #     torch.cat(self._spanner_far_pose, dim=-1), env_ids
-            # )
-            # spanner.write_root_velocity_to_sim(
-            #     torch.zeros(1, 6, device=self.device), env_ids
-            # )
         else:
             raise ValueError(f"Unknown reset mode: {mode}")
 
@@ -338,10 +310,6 @@ class EnvProxy:
             }
         except Exception as e:
             return {"ok": False, "reason": f"roi check failed: {e}"}
-
-        print(
-            f"[EnvProxy] Initialized with buffer_size={buffer_size}, store_images={store_images}"
-        )
 
     @property
     def device(self):
@@ -419,7 +387,11 @@ class EnvProxy:
         empty_result = (None, None, None, None, {})
 
         if isinstance(action, torch.Tensor):
-            action = ActionType(data=action, metadata={})
+            # Preserve skill_name in metadata for success_item checking
+            metadata = {}
+            if self._current_skill_name:
+                metadata["skill_name"] = self._current_skill_name
+            action = ActionType(data=action, metadata=metadata)
 
         metadata = action.metadata or {}
         raw_data = action.data
@@ -452,6 +424,10 @@ class EnvProxy:
         last_result = self._simulator.step_env(action_payload)
         if last_result is None:
             return empty_result
+
+        # Save last step info for success_item checking after initialization
+        if last_result and len(last_result) >= 5:
+            self._last_step_info = last_result[4] if isinstance(last_result[4], dict) else {}
 
         return last_result
 
@@ -503,7 +479,48 @@ class EnvProxy:
             self.switch_heavybox = None  # reset heavy box switch state
             # 如果是缺箱子测试场景，重置后直接把箱子移走
             if self.scene_mode == "missing_box_human_intervention_test":
-                self.reset_box_and_spanner("far")
+                self.reset_box("far")
+
+            obs = self._simulator.get_current_observation()
+            return (obs.data if obs else None), {}
+        return None, {}
+
+    def set_test_scene_mode(self, mode: str):
+        """设置测试场景模式并触发场景重置
+
+        Args:
+            mode: 场景模式，可选值：
+                - "full_task": 完整任务
+                - "move_box": 调整箱子位置测试
+                - "open_box": 按下按钮开箱测试
+                - "grasp_spanner": 抓取扳手测试
+                - "long_sequence": 长序列测试
+        """
+        # 通过服务器设置场景模式
+        self._simulator.set_test_scene_mode(mode)
+        self._current_test_scene_mode = mode
+        print(f"[EnvProxy] Test scene mode set to: {mode}")
+
+    def reset_with_scene_mode(self, mode: str):
+        """根据指定场景模式重置环境
+
+        Args:
+            mode: 场景模式
+        """
+        # 先设置场景模式
+        self.set_test_scene_mode(mode)
+        # 然后重置环境（服务器端会根据模式设置场景）
+        success = self._simulator.reset_env(scene_mode=mode)
+        if success:
+            self._scene_cache_valid = False
+
+            # 根据场景模式设置 switch_heavybox 状态
+            # open_box 和 grasp_spanner 场景模拟 switch_to_heavy_box 已完成的状态
+            if mode in ("open_box", "grasp_spanner"):
+                self.switch_heavybox = True
+            else:
+                # move_box, long_sequence, full_task 从轻箱子开始
+                self.switch_heavybox = None
 
             obs = self._simulator.get_current_observation()
             return (obs.data if obs else None), {}

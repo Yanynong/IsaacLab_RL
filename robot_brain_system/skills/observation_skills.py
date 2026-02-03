@@ -71,9 +71,9 @@ class ObjectTracking(BaseSkill):
             and camera_name not in self.banned_cameras
         }
         self.vlm = OpenAIAdapter(
-            "qwen2.5-vl-32b-awq",
-            api_key="123",
-            base_url="http://127.0.0.1:8000/v1",
+            model_name=self.cfg.get("model_name", "custom_model"),
+            api_key=self.cfg.get("api_key", "123"),
+            base_url=self.cfg.get("base_url", "http://127.0.0.1:8000/v1"),
         )
         sam_checkpoint = "thirdparty/sam2/checkpoints/sam2.1_hiera_large.pt"
         sam_model_config = "configs/sam2.1/sam2.1_hiera_l.yaml"

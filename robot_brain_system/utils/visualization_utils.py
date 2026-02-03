@@ -1,5 +1,5 @@
-from typing import Tuple,List, Optional
-
+from typing import List, Optional
+import os
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Rectangle
@@ -12,7 +12,9 @@ def visualize_all(
     save_path: Optional[str] = None,
     dpi: int = 100,
     return_result: bool = False,
-) -> None:
+    save_subplots: bool = False,
+    output_dir: Optional[str] = None,
+):
     """
     可视化图像、边界框和mask
 
@@ -22,7 +24,10 @@ def visualize_all(
     mask: 多目标mask数组，每个像素值为对象ID (0表示背景)
     save_path: 图片保存路径 (None则显示)
     dpi: 输出图像分辨率
+    save_subplots: 是否单独保存每个子图
+    output_dir: 子图输出目录 (仅当 save_subplots=True 时使用)
     """
+
     # 创建画布
     fig, axs = plt.subplots(2, 2, figsize=(12, 10))
     fig.suptitle("Visualization Results", fontsize=16)
@@ -58,9 +63,7 @@ def visualize_all(
         for obj_id in unique_ids:
             if obj_id == 0:
                 continue
-            color = plt.cm.get_cmap("tab10")(obj_id % 10)[
-                :3
-            ]  # 使用tab10颜色循环
+            color = plt.cm.get_cmap("tab10")(obj_id % 10)[:3]
             colored_mask[mask == obj_id] = np.array(color) * 255
         axes[2].imshow(colored_mask)
         axes[2].set_title("Segmentation Mask")
@@ -75,6 +78,7 @@ def visualize_all(
     if mask is not None:
         # 创建半透明覆盖层
         overlay = np.zeros((*mask.shape, 4), dtype=np.float32)
+        unique_ids = np.unique(mask)
         for obj_id in unique_ids:
             if obj_id == 0:
                 continue
@@ -94,6 +98,75 @@ def visualize_all(
         print(f"Visualization saved to {save_path}")
     else:
         plt.show()
+
+    # 如果需要，单独保存每个子图
+    if save_subplots and output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+        # 保存各个子图
+        # 1. 原始图像
+        fig_orig = plt.figure(figsize=(6, 5))
+        ax_orig = fig_orig.add_subplot(111)
+        ax_orig.imshow(image)
+        ax_orig.axis("off")
+        orig_path = os.path.join(output_dir, "original.png")
+        fig_orig.savefig(orig_path, bbox_inches="tight", dpi=dpi)
+        print(f"Subplot saved to {orig_path}")
+        plt.close(fig_orig)
+
+        # 2. 带边界框的图像
+        fig_bbox = plt.figure(figsize=(6, 5))
+        ax_bbox = fig_bbox.add_subplot(111)
+        ax_bbox.imshow(image)
+        if bboxes:
+            for bbox in bboxes:
+                x1, y1, x2, y2 = bbox
+                rect = Rectangle(
+                    (x1, y1),
+                    x2 - x1,
+                    y2 - y1,
+                    linewidth=2,
+                    edgecolor="r",
+                    facecolor="none",
+                )
+                ax_bbox.add_patch(rect)
+        ax_bbox.axis("off")
+        bbox_path = os.path.join(output_dir, "bbox.png")
+        fig_bbox.savefig(bbox_path, bbox_inches="tight", dpi=dpi)
+        print(f"Subplot saved to {bbox_path}")
+        plt.close(fig_bbox)
+
+        # 3. Mask
+        fig_mask = plt.figure(figsize=(6, 5))
+        ax_mask = fig_mask.add_subplot(111)
+        if mask is not None:
+            colored_mask = np.zeros((*mask.shape, 3), dtype=np.uint8)
+            unique_ids = np.unique(mask)
+            for obj_id in unique_ids:
+                if obj_id == 0:
+                    continue
+                color = plt.cm.get_cmap("tab10")(obj_id % 10)[:3]
+                colored_mask[mask == obj_id] = np.array(color) * 255
+            ax_mask.imshow(colored_mask)
+        else:
+            ax_mask.imshow(np.zeros_like(image))
+        ax_mask.axis("off")
+        mask_path = os.path.join(output_dir, "mask.png")
+        fig_mask.savefig(mask_path, bbox_inches="tight", dpi=dpi)
+        print(f"Subplot saved to {mask_path}")
+        plt.close(fig_mask)
+
+        # 4. Overlay
+        fig_overlay = plt.figure(figsize=(6, 5))
+        ax_overlay = fig_overlay.add_subplot(111)
+        ax_overlay.imshow(image)
+        if overlay is not None:
+            ax_overlay.imshow(overlay)
+        ax_overlay.axis("off")
+        overlay_path = os.path.join(output_dir, "overlay.png")
+        fig_overlay.savefig(overlay_path, bbox_inches="tight", dpi=dpi)
+        print(f"Subplot saved to {overlay_path}")
+        plt.close(fig_overlay)
 
     plt.close()
     if return_result:

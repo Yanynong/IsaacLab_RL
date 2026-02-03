@@ -30,8 +30,13 @@ from ..ui.console import global_console
 # Import skills to register them in client-side registry for brain planning
 import robot_brain_system.skills  # noqa: F401
 
+# Mixin classes for code organization
+from .system_autotest import AutotestMixin
+from .system_commands import CommandsMixin
+from .system_scene import SceneMixin
 
-class RobotBrainSystem:
+
+class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
     """
     Main system that orchestrates the Isaac simulator, skills, and brain.
     """
@@ -44,6 +49,24 @@ class RobotBrainSystem:
         self.pending_human_feedback: Optional[str] = None  # 存储待处理的人类反馈
         self.scene_mode = self.config.get("simulator", {}).get("scene_mode", "default")
         self.scene_ready = self.scene_mode != "missing_box_human_intervention_test"
+
+        # 测试场景模式 (用于基础操作指令测试)
+        self.current_test_scene: Optional[str] = None
+        self.task_start_time: Optional[float] = (
+            None  # 任务启动时间，用于基础场景超时判断
+        )
+        # 从配置中读取基础场景超时时间，默认 300 秒
+        self.basic_scene_timeout: float = self.config.get("test_scenes", {}).get(
+            "basic_scene_timeout", 300.0
+        )
+
+        # AutoTest 状态
+        self.is_autotesting = False
+        self.autotest_thread: Optional[threading.Thread] = None
+        self.autotest_results = []  # 存储测试结果
+        self.autotest_current_index = 0
+        self.autotest_total_count = 0
+        self.autotest_scene = ""
 
         # Core components
         self.simulator: Optional[IsaacSimulator] = None
@@ -101,14 +124,14 @@ class RobotBrainSystem:
             )
             self.console.log("system", "EnvProxy created successfully.")
 
-            # 缺箱子测试场景：启动即将箱子/扳手移走，等待人工重置
+            # 缺箱子测试场景：启动即将箱子移走，等待人工重置
             if self.scene_mode == "missing_box_human_intervention_test":
                 try:
-                    self.env_proxy.reset_box_and_spanner("far")
+                    self.env_proxy.reset_box("far")
                     self.scene_ready = False
                     self.console.log(
                         "system",
-                        "Scene mode=missing_box_human_intervention_test: box/spanner moved far for intervention test.",
+                        "Scene mode=missing_box_human_intervention_test: box moved far for intervention test.",
                     )
                 except Exception as e:
                     self.console.log("error", f"Failed to place far-mode assets: {e}")
@@ -185,8 +208,17 @@ class RobotBrainSystem:
             self.state.is_running = False
             return False
 
+    # AutoTest methods are in system_autotest.py (AutotestMixin)
+
     def shutdown(self):
         """Shutdown the system."""
+        # 停止自动测试（如果正在运行）
+        if self.is_autotesting:
+            self.console.log("system", "正在停止自动测试...")
+            self.is_autotesting = False
+            if self.autotest_thread and self.autotest_thread.is_alive():
+                self.autotest_thread.join(timeout=5)
+
         self.print("[RobotBrainSystem] Shutting down...")
         if self.is_shutdown_requested and not self.state.is_running:
             self.print("[RobotBrainSystem] Already shutdown or shutdown in progress.")
@@ -210,12 +242,17 @@ class RobotBrainSystem:
 
         # Wait for main thread
         if self.main_thread and self.main_thread.is_alive():
-            self.print("[RobotBrainSystem] Waiting for main loop to terminate...")
-            self.main_thread.join(timeout=10)
-            if self.main_thread.is_alive():
+            if self.main_thread is threading.current_thread():
                 self.print(
-                    "[RobotBrainSystem] Warning: Main loop did not terminate in time."
+                    "[RobotBrainSystem] Shutdown called from main loop thread; skipping join."
                 )
+            else:
+                self.print("[RobotBrainSystem] Waiting for main loop to terminate...")
+                self.main_thread.join(timeout=10)
+                if self.main_thread.is_alive():
+                    self.print(
+                        "[RobotBrainSystem] Warning: Main loop did not terminate in time."
+                    )
 
         self.state.status = SystemStatus.SHUTDOWN
         self.print("[RobotBrainSystem] Shutdown complete")
@@ -245,6 +282,9 @@ class RobotBrainSystem:
 
         self.print(f"[RobotBrainSystem] Received task instruction: {instruction}")
         try:
+            # 记录任务启动时间（用于基础场景超时判断）
+            self.task_start_time = time.time()
+
             # 状态转换：IDLE -> THINKING
             self.state.status = SystemStatus.THINKING
             obs = self.env_proxy.get_latest_observation()
@@ -429,13 +469,29 @@ class RobotBrainSystem:
                 skills_info[skill_name] = skill_info
         return skills_info
 
-    def reset_simulation(self) -> bool:
-        """Reset the simulation environment."""
+    def reset_simulation(self, scene_mode: Optional[str] = None) -> bool:
+        """Reset the simulation environment.
+
+        Args:
+            scene_mode: 如果指定，会根据该模式重置场景。
+                        如果为 None，则使用 self.current_test_scene。
+        """
         if not self.simulator or not self.simulator.is_initialized:
             self.print("[RobotBrainSystem] Simulator not ready for reset.")
             return False
+
+        # 确定要使用的场景模式
+        mode = scene_mode or self.current_test_scene
+
         try:
-            resp, _ = self.env_proxy.reset()
+            if mode:
+                # 如果有场景模式，使用带模式的重置
+                self.print(f"[RobotBrainSystem] Resetting with scene mode: {mode}")
+                resp, _ = self.env_proxy.reset_with_scene_mode(mode)
+            else:
+                # 默认重置
+                resp, _ = self.env_proxy.reset()
+
             if resp is not None:
                 self.print("[RobotBrainSystem] Simulation reset successfully.")
                 return True
@@ -449,11 +505,16 @@ class RobotBrainSystem:
             traceback.print_exc()
             return False
 
-    def reset(self) -> bool:
+    def reset(self, scene_mode: Optional[str] = None) -> bool:
+        """Reset the entire system.
+
+        Args:
+            scene_mode: 可选的场景模式，如果指定会重置到该场景状态。
+        """
         self.print("[RobotBrainSystem] Resetting system...")
 
-        # 1. Reset simulation environment
-        self.reset_simulation()
+        # 1. Reset simulation environment (with scene mode if specified)
+        self.reset_simulation(scene_mode)
 
         # 2. Reset Brain (includes BrainState with task_memory, and BrainMemory instances)
         self.brain.reset()
@@ -689,6 +750,74 @@ class RobotBrainSystem:
             "brain_state": brain_state,
         }
 
+    def _check_basic_scene_skill_completed(self, skill_info: dict) -> bool:
+        """
+        检查是否完成了基础场景对应的技能，如果是则终止任务。
+
+        基础场景测试逻辑：
+        - 不管 Brain 返回什么 plan（可能有多个技能）
+        - 只要场景对应的技能完成 → 立即终止任务，标记成功
+
+        Args:
+            skill_info: 刚完成的技能信息
+
+        Returns:
+            True: 场景测试完成，应该终止
+            False: 不是基础场景或不是对应技能，继续执行
+        """
+        # 检查是否是基础场景
+        test_scenes_config = self.config.get("test_scenes", {})
+        basic_scenes = test_scenes_config.get("basic_scenes", [])
+
+        if self.current_test_scene not in basic_scenes:
+            return False
+
+        # 检查刚完成的技能是否是场景对应的技能
+        scene_to_skill = test_scenes_config.get("scene_to_skill", {})
+        target_skill = scene_to_skill.get(self.current_test_scene)
+
+        if not target_skill:
+            return False
+
+        completed_skill = skill_info.get("name")
+        if completed_skill != target_skill:
+            return False
+
+        # 场景对应的技能完成！立即终止任务
+        scene_display_names = test_scenes_config.get("scene_display_names", {})
+        scene_name_cn = scene_display_names.get(
+            self.current_test_scene, self.current_test_scene
+        )
+
+        self.console.log(
+            "system",
+            f"✓ 基础场景 '{scene_name_cn}' 测试成功！技能 '{target_skill}' 已完成。",
+        )
+
+        # 终止所有待执行的技能
+        self.brain.interrupt_task(f"基础场景 '{scene_name_cn}' 测试完成")
+
+        # 更新系统状态
+        self.state.status = SystemStatus.IDLE
+        self.task_start_time = None
+
+        # AutoTest 模式下不自动 rerandom（由 AutoTest 控制）
+        if not self.is_autotesting:
+            self.console.log(
+                "system",
+                f"正在重新随机化场景 '{scene_name_cn}' 准备下一轮测试...",
+            )
+            try:
+                self._rerandom_current_scene()
+                self.console.log(
+                    "system",
+                    "✓ 场景已重新随机化，可使用 /execute 开始新一轮测试",
+                )
+            except Exception as e:
+                self.console.log("error", f"自动重新随机化失败：{e}")
+
+        return True
+
     def _manage_skill_lifecycle(self, skill_status):
         """
         处理非运行状态下的技能逻辑：检查上一个技能结果，启动下一个技能。
@@ -733,7 +862,24 @@ class RobotBrainSystem:
                     SkillStatus.TIMEOUT,
                     SkillStatus.INTERRUPTED,
                 ]:
-                    # 技能结束，处理完成逻辑
+                    # 基础场景测试优先检查：如果是场景对应的技能完成，跳过 summary/replan 直接结束
+                    if skill_status == SkillStatus.COMPLETED:
+                        if self._check_basic_scene_skill_completed(last_skill):
+                            # 只更新技能状态，不触发 summary/replan
+                            self.state.skill_history[-1]["result"] = skill_status_str
+                            self.state.skill_history[-1]["status_info"] = (
+                                skill_status_info
+                            )
+                            self.state.skill_history[-1]["execution_summary"] = (
+                                "基础场景测试成功，跳过总结"
+                            )
+                            skill_index = last_skill["index"]
+                            self.brain.mark_skill_status(
+                                skill_index, SkillStatus.COMPLETED
+                            )
+                            return  # 终止当前循环，不启动下一个技能
+
+                    # 技能结束，处理完成逻辑（包含 summary 和 replan）
                     self._handle_skill_completion(
                         skill_status_str,
                         skill_status_info,
@@ -798,7 +944,14 @@ class RobotBrainSystem:
                     )
                     self._handle_user_input(user_input)
                 except queue.Empty:
-                    pass  # 无输入，继续执行周期性任务
+                    # 无输入时的处理
+                    # 只在 IDLE 状态（等待任务开始）时更新环境，防止仿真器卡死
+                    # EXECUTING 状态下由 skill_executor 负责 update，避免重复调用
+                    if self.state.status == SystemStatus.IDLE:
+                        try:
+                            self.env_proxy.update(return_obs=False)
+                        except Exception as e:
+                            self.console.log("error", f"Environment update error: {e}")
 
                 if not self.state.is_running:  # Paused or shutting down
                     continue
@@ -899,179 +1052,8 @@ class RobotBrainSystem:
             # No need to clear state.obs_history (deprecated)
             pass
 
-    # [NEW] 用户输入路由逻辑
-    def _handle_user_input(self, user_input: str):
-        """统一处理用户输入：指令 vs 自然语言"""
-        user_input = user_input.strip()
-        if not user_input:
-            return
-
-        # 1. 编辑/命令模式
-        if user_input.startswith("/"):
-            self._handle_slash_command(user_input)
-            return
-
-        # 2. 技能交互模式 (HumanIntervention)
-        # 如果当前正在运行特定技能，且技能需要输入，则优先转发并阻止系统级中断逻辑
-        current_skill_name = "None"
-        if self.skill_executor.is_running():
-            current_skill_name = self.skill_executor.current_skill_name
-
-        if current_skill_name == "human_intervention":
-            self.skill_executor.inject_input(user_input)
-            return
-
-        # 3. 默认模式：自然语言交互
-        if self.state.status == SystemStatus.IDLE:
-            self.console.log("system", f"New Task Request: {user_input}")
-            # threading.Thread(target=self.execute_task, args=(user_input,)).start()
-            self.execute_task(user_input)
-            return
-
-        elif self.state.status == SystemStatus.EXECUTING:
-            self.console.log(
-                "system", f"⚠️  INTERRUPTION: Human Feedback received: '{user_input}'"
-            )
-            # 启动反馈重规划
-            # threading.Thread(
-            #     target=self._trigger_feedback_replan, args=(user_input,)
-            # ).start()
-            return self._trigger_feedback_replan(user_input)
-
-        else:
-            self.console.log(
-                "info", f"System busy ({self.state.status.name}), input ignored."
-            )
-
-    # [NEW] 反馈重规划逻辑
-    def _trigger_feedback_replan(self, feedback_text: str):
-        """
-        存储人类反馈并打断当前技能。
-
-        不直接调用 replan_task，而是：
-        1. 存储 feedback 到 pending_human_feedback
-        2. 终止当前技能（状态设为 INTERRUPTED）
-        3. 让状态机自然流转：
-           - _manage_skill_lifecycle 检测到技能结束
-           - _handle_skill_completion 被调用
-           - 其中会消费 pending_human_feedback 并传递给 replan_task
-
-        这样避免了重复 replan 的问题。
-        """
-        # 1. 存储反馈，等待状态机消费
-        self.pending_human_feedback = feedback_text
-        self.console.log(
-            "system", "Human feedback stored, will be used in next replan."
-        )
-
-        # 2. 终止当前技能（如果正在运行）
-        if self.skill_executor.is_running():
-            self.skill_executor.terminate_current_skill(
-                SkillStatus.INTERRUPTED, status_info=f"Human Feedback: {feedback_text}"
-            )
-            # 不需要手动调用 replan，状态机会自动处理
-        else:
-            # 技能未运行，可能在等待下一个技能启动
-            # 此时直接触发 replan
-            self.console.log(
-                "system", "No skill running, triggering immediate replan..."
-            )
-            try:
-                obs = self.env_proxy.get_latest_observation()
-                current_task = self.brain.get_current_task()
-                current_plan = self.brain.get_current_plan()
-
-                if current_task and current_plan and obs:
-                    human_feedback = self.pending_human_feedback or ""
-                    self.pending_human_feedback = None
-
-                    self.brain.replan_task(
-                        current_task,
-                        current_plan,
-                        self.state.skill_history,
-                        obs,
-                        human_feedback=human_feedback,
-                    )
-            except Exception as e:
-                self.console.log("error", f"Immediate replan failed: {e}")
-
-    # [NEW] Slash 命令处理
-    def _handle_slash_command(self, command_str: str):
-        """处理 /cmd 参数 指令"""
-        parts = command_str[1:].split(" ")
-        cmd = parts[0].lower()
-        args = parts[1:]
-
-        if cmd in ["exit", "quit"]:
-            self.shutdown()
-        elif cmd in ["stop", "abort"]:
-            self.interrupt_task("User command /stop")
-        elif cmd in ["plan", "ls"]:
-            current_plan = self.brain.get_current_plan() if self.brain else None
-            if current_plan:
-                self.console.log("brain", "\n" + current_plan.pretty_print())
-            else:
-                self.console.log("info", "No active plan.")
-        elif cmd == "del":
-            current_plan = self.brain.get_current_plan() if self.brain else None
-            if current_plan and args:
-                try:
-                    idx = int(args[0])
-                    current_plan.delete_skill(idx)
-                    self.console.log("brain", f"Deleted step {idx}.")
-                except Exception:
-                    self.console.log("error", "Usage: /del <index>")
-            else:
-                self.console.log("info", "No active plan or missing index.")
-        elif cmd == "help":
-            self.console.log(
-                "info",
-                "/stop - Abort task\n/plan - Show plan\n/del <idx> - Delete step",
-            )
-        elif cmd == "reset_box":
-            mode = "normal"
-            if args and args[0] in ["far", "normal"]:
-                mode = args[0]
-            try:
-                self.env_proxy.reset_box_and_spanner(
-                    mode,
-                    snapshot_path=os.path.join(
-                        self.log_path, f"{time.time()}_reset_box.png"
-                    ),
-                )
-                self.scene_ready = mode == "normal"
-                self.console.log(
-                    "system",
-                    f"""/reset_box applied with mode={mode}. scene_ready={
-                        self.scene_ready
-                    }. Snapshot={
-                        os.path.join(self.log_path, f"{time.time()}_reset_box.png")
-                        if mode == "normal"
-                        else "skipped"
-                    }""",
-                )
-
-            except Exception as e:
-                self.console.log("error", f"/reset_box failed: {e}")
-
-        elif cmd == "reset_spanner":
-            # 人为干扰使得扳手位置重置
-            try:
-                self.env_proxy.reset_spanner_position()
-                self.console.log(
-                    "system",
-                    """/reset_spanner applied.""",
-                )
-            except Exception as e:
-                self.console.log("error", f"/reset_spanner failed: {e}")
-        elif cmd == "reset":
-            try:
-                self.reset()
-                self.console.log("system", "/reset completed.")
-            except Exception as e:
-                self.console.log("error", f"/reset failed: {e}")
-        else:
-            self.console.log("error", f"Unknown command: {cmd}")
+    # Command handling methods are in system_commands.py (CommandsMixin)
+    # Scene management methods are in system_scene.py (SceneMixin)
 
 
 if __name__ == "__main__":

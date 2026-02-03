@@ -7,9 +7,14 @@ ImagePipeline 测试脚本
 - 启动仿真环境获取相机输入
 - 提供交互式终端 UI 进行测试
 - 支持切换相机、重置环境、切换场景模式等
+- 支持 AutoTest 自动化批量测试功能
 
 用法：
     ./isaaclab.sh -p scripts/run_imagepipeline.py
+
+AutoTest 命令：
+    /autotest <scene> <N>    运行 N 次自动化测试
+    /autotest all <N>        对所有 3 个场景各运行 N 次测试
 """
 
 import time
@@ -25,6 +30,7 @@ from PIL import Image
 
 from robot_brain_system.ui.console import global_console
 from robot_brain_system.skills.imagepipleline import ImagePipeline
+from robot_brain_system.tests.imagepipeline_autotest import ImagePipelineAutoTest
 from robot_brain_system.core.model_adapters_v2 import OpenAIAdapter
 from robot_brain_system.utils.config_utils import hydra_context_base
 from cutie.utils.get_default_model import get_default_model
@@ -50,6 +56,10 @@ class ImagePipelineTester:
         self.vlm = None
         self.cutie_model = None
         self.is_running = False
+
+        # AutoTest 支持
+        self.autotest_runner = None
+        self.is_autotesting = False
 
         # SAM2 配置
         self.sam_checkpoint = "thirdparty/sam2/checkpoints/sam2.1_hiera_large.pt"
@@ -169,7 +179,7 @@ class ImagePipelineTester:
 
     def test_initialize_with_instruction(
         self, instruction: str, camera_name: str | None = None, visualize: bool = True
-    ) -> bool:
+    ) -> tuple[np.ndarray | None, list | None]:
         """
         测试 ImagePipeline.initialize_with_instruction 方法
 
@@ -177,6 +187,9 @@ class ImagePipelineTester:
             instruction: 目标对象描述
             camera_name: 相机名称（None 则使用当前相机）
             visualize: 是否可视化
+
+        Returns:
+            (mask, bboxes): 分割掩码和边界框列表，失败时返回 (None, None)
         """
         camera = camera_name or self.current_camera
 
@@ -185,7 +198,7 @@ class ImagePipelineTester:
                 "error",
                 f"[Tester] Camera '{camera}' not found. Available: {self.available_cameras}",
             )
-            return False
+            return None, None
 
         global_console.log("skill", "[Tester] Testing initialize_with_instruction:")
         global_console.log("skill", f"  - Target: {instruction}")
@@ -197,14 +210,14 @@ class ImagePipelineTester:
             obs = self.env_proxy.update(return_obs=True)
             if obs is None:
                 global_console.log("error", "[Tester] Failed to get observation")
-                return False
+                return None, None
 
             obs_dict = obs.data.get("policy", {})
             frame_tensor = obs_dict.get(camera)
 
             if frame_tensor is None:
                 global_console.log("error", f"[Tester] No data for camera: {camera}")
-                return False
+                return None, None
 
             frame = frame_tensor[0].cpu().numpy()
 
@@ -247,15 +260,15 @@ class ImagePipelineTester:
             else:
                 global_console.log("skill", "[Tester] Result: No mask generated")
 
-            return True
+            return mask, bboxes
 
         except ValueError as e:
             global_console.log("error", f"[Tester] Target not found: {e}")
-            return False
+            return None, None
         except Exception as e:
             global_console.log("error", f"[Tester] Test failed: {e}")
             traceback.print_exc()
-            return False
+            return None, None
 
     def test_update_masks(self, visualize: bool = True) -> bool:
         """测试 update_masks 方法（需要先调用 initialize_with_instruction）"""
@@ -481,6 +494,12 @@ def print_help():
 ║   update               测试 update_masks (需先 test)              ║
 ║   track [N]            连续追踪 N 帧 (默认 10)                     ║
 ║                                                                   ║
+║ AutoTest 自动化测试：                                              ║
+║   /autotest <scene> <N>  运行 N 次自动化测试                       ║
+║                          例：/autotest scene1 10                  ║
+║   /autotest all <N>      对所有场景各运行 N 次测试                 ║
+║                          例：/autotest all 5                      ║
+║                                                                   ║
 ║ 场景命令：                                                        ║
 ║   scenes               列出所有测试场景                            ║
 ║   scene <name>         启用测试场景                                ║
@@ -676,6 +695,52 @@ def backend_worker(cfg: DictConfig):
                     global_console.log("system", "[Tester] Pipeline cleared")
                 else:
                     global_console.log("info", "[Tester] No pipeline to clear")
+
+            # AutoTest 命令
+            elif command == "/autotest" or command == "autotest":
+                if not args or len(args) < 2:
+                    global_console.log(
+                        "error", "Usage: /autotest <scene> <N>  OR  /autotest all <N>"
+                    )
+                    global_console.log("info", "Examples:")
+                    global_console.log("info", "  /autotest scene1 10")
+                    global_console.log("info", "  /autotest red_box 20")
+                    global_console.log("info", "  /autotest all 5")
+                    continue
+
+                scene_arg = args[0].lower()
+                try:
+                    num_tests = int(args[1])
+                except ValueError:
+                    global_console.log("error", f"Invalid number: {args[1]}")
+                    continue
+
+                if num_tests <= 0:
+                    global_console.log("error", "Number of tests must be > 0")
+                    continue
+
+                # 创建 AutoTest runner（如果不存在）
+                if tester.autotest_runner is None:
+                    tester.autotest_runner = ImagePipelineAutoTest(tester)
+
+                # 运行测试
+                if scene_arg == "all":
+                    global_console.log(
+                        "system",
+                        f"[AutoTest] Running {num_tests} tests for all scenes...",
+                    )
+                    tester.is_autotesting = True
+                    tester.autotest_runner.run_all_scenes(num_tests)
+                    tester.is_autotesting = False
+                else:
+                    # 单场景测试
+                    global_console.log(
+                        "system",
+                        f"[AutoTest] Running {num_tests} tests for scene '{scene_arg}'...",
+                    )
+                    tester.is_autotesting = True
+                    tester.autotest_runner.run_scene_autotest(scene_arg, num_tests)
+                    tester.is_autotesting = False
 
             else:
                 global_console.log(

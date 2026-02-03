@@ -150,6 +150,16 @@ class SkillExecutorClient:
                 self.env_proxy._simulator.set_env_decimation(5)
 
             if skill_def.execution_mode == ExecutionMode.STEPACTION:
+                # Set skill name BEFORE creating instance so initialization can use it
+                self.current_skill_name = skill_name
+                self.current_skill_params = parameters
+                
+                # Set skill name in env_proxy for bare tensor action metadata
+                self.env_proxy._current_skill_name = skill_name
+                
+                # Clear last step info before initialization
+                self.env_proxy._last_step_info = {}
+                
                 # Create skill instance (passes env_proxy as 'env')
                 self.current_skill = skill_def.function(policy_device, **parameters)
 
@@ -161,8 +171,16 @@ class SkillExecutorClient:
                     or obs_dict
                 )
 
-                self.current_skill_name = skill_name
-                self.current_skill_params = parameters
+                # Check if success_item was triggered during initialization
+                last_info = getattr(self.env_proxy, '_last_step_info', {})
+                if isinstance(last_info, dict) and last_info.get("skill_success"):
+                    self.status = SkillStatus.COMPLETED
+                    self.status_info = "Succeeded by server success_item during initialization"
+                    self.print(
+                        f"[SkillExecutorClient] Skill '{skill_name}' succeeded during initialization (server-reported)"
+                    )
+                    return True, obs_dict
+
                 self.status = SkillStatus.RUNNING
 
                 # Start auto-execution thread
@@ -305,6 +323,10 @@ class SkillExecutorClient:
         self.status = skill_status
         self.status_info = status_info
         self._reset_current_skill_state()
+        
+        # Clear skill name in env_proxy
+        if hasattr(self.env_proxy, '_current_skill_name'):
+            self.env_proxy._current_skill_name = None
 
     def change_current_skill_status(self, status: SkillStatus):
         """

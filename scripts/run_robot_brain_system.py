@@ -6,7 +6,7 @@ import multiprocessing
 import matplotlib
 from omegaconf import DictConfig
 import hydra
-from hydra.core.global_hydra import GlobalHydra  # [新增]
+from hydra.core.global_hydra import GlobalHydra
 
 # 导入全局控制台
 from robot_brain_system.ui.console import global_console
@@ -24,12 +24,10 @@ def backend_worker(cfg: DictConfig):
     from robot_brain_system.utils.logging_utils import setup_logging
 
     # 1. 设置文件日志
-    # 注意：ConsoleUI 已经接管了 stdout/stderr，这里的 logger 主要用于写文件
-    # 我们不需要它打印到控制台，否则会和 UI 冲突
     logger = setup_logging(
         log_level="INFO",
         log_file=cfg["monitoring"]["log_file"],
-        redirect_print=False,  # 确保不重复接管 print
+        redirect_print=False,
     )
 
     global_console.log("system", "--- ROBOT BRAIN SYSTEM STARTED ---")
@@ -43,7 +41,7 @@ def backend_worker(cfg: DictConfig):
         traceback.print_exc()
         return
 
-    # Ensure UI exit triggers system shutdown to stop subprocesses
+    # Ensure UI exit triggers system shutdown
     def _on_ui_exit():
         try:
             if system.state.is_running:
@@ -72,17 +70,41 @@ def backend_worker(cfg: DictConfig):
         system.shutdown()
         return
 
-    # 5. 执行任务
-    task_instruction = "先调整箱子的位置和方向，然后 grasp the spanner in the red box, then move the spanner to the white hand palm, and release it there."
-    task_instruction = "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"
-    # task_instruction = "move to the red box"
+    # 5. 设置测试场景模式
+    test_mode = cfg.get("task", {}).get("test_mode", "full_task")
+    if test_mode != "full_task":
+        global_console.log("system", f"Setting test scene mode to: {test_mode}")
+        try:
+            system.env_proxy.set_test_scene_mode(test_mode)
+            system.current_test_scene = test_mode
+            if not system.reset():
+                global_console.log("error", "Failed to reset with test scene mode.")
+        except Exception as e:
+            global_console.log("error", f"Failed to set test scene mode: {e}")
 
-    global_console.log("brain", f"Executing Task: {task_instruction}")
+    # 6. 执行任务（根据配置决定是否自动开始）
+    auto_start = cfg.get("task", {}).get("auto_start", False)
 
-    if not system.execute_task(task_instruction):
-        global_console.log("error", f"Failed to start task: {task_instruction}")
+    if auto_start:
+        task_instruction = cfg.get("task", {}).get(
+            "default_instruction",
+            "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。",
+        )
+        global_console.log("brain", f"[AUTO-START] Executing Task: {task_instruction}")
+        if not system.execute_task(task_instruction):
+            global_console.log("error", f"Failed to start task: {task_instruction}")
+    else:
+        global_console.log(
+            "system",
+            "System ready. Waiting for user commands.\n"
+            "  - Type your task instruction to start\n"
+            "  - Use /scene <mode> to switch test scenarios\n"
+            "  - Use /scenes to list available scenarios\n"
+            "  - Use /help for more commands",
+        )
+        task_instruction = None
 
-    # 6. 监控循环
+    # 7. 监控循环
     global_console.log(
         "info", "Monitoring task execution... (Press Ctrl+C or type /exit to quit)"
     )
@@ -95,32 +117,15 @@ def backend_worker(cfg: DictConfig):
         while system.state.is_running:
             time.sleep(2)
 
-            # 直接从 SystemState 获取状态枚举，而非从 get_status() 字符串判断
-            system_status = system.state.status  # SystemStatus 枚举
+            system_status = system.state.status
             status_dict = system.get_status()
-
-            # Brain 状态：从 status 字典获取布尔标志
             brain_has_task = status_dict.get("brain", {}).get("has_task", False)
-            brain_has_pending_skills = status_dict.get("brain", {}).get(
-                "has_pending_skills", False
-            )
-
-            # Skill Executor 状态
-            skill_executor_status = (
-                status_dict.get("simulator", {})
-                .get("skill_executor", {})
-                .get("status", "unknown")
-            )
-
-            # 调试日志（可选）
-            # global_console.log(
-            #     "info",
-            #     f"STATUS | Sys: {system_status.name} | Brain has_task: {brain_has_task} | Skill: {skill_executor_status}",
-            # )
 
             # === 成功完成判断 ===
-            # 系统处于 IDLE 且 Brain 没有待执行任务
             if system_status == SystemStatus.IDLE and not brain_has_task:
+                if not auto_start:
+                    continue
+
                 global_console.log(
                     "success", "Task completed: System is IDLE and Brain has no task."
                 )
@@ -132,7 +137,7 @@ def backend_worker(cfg: DictConfig):
 
                 global_console.log(
                     "brain",
-                    f"Restarting Task (Run {success_times, failed_times + 1}/{success_times}:{failed_times}/{running_times})...",
+                    f"Restarting Task (Run {success_times + failed_times}/{running_times})...",
                 )
                 if not system.reset():
                     global_console.log("error", "System reset failed.")
@@ -144,10 +149,13 @@ def backend_worker(cfg: DictConfig):
                     failed_times += 1
 
             # === 错误处理 ===
-
             elif system_status == SystemStatus.ERROR:
                 error_msg = system.state.error_message or "Unknown error"
                 global_console.log("error", f"System entered ERROR state: {error_msg}")
+
+                if not auto_start:
+                    continue
+
                 failed_times += 1
 
                 if success_times + failed_times >= running_times:
@@ -183,8 +191,6 @@ def backend_worker(cfg: DictConfig):
             except Exception as e:
                 global_console.log("error", f"System shutdown failed: {e}")
         global_console.log("system", "Backend worker finished.")
-        # 可选：任务结束后通知 UI 退出，或者保持 UI 开启查看日志
-        # global_console.stop()
 
 
 @hydra.main(
@@ -193,21 +199,16 @@ def backend_worker(cfg: DictConfig):
 def main(cfg: DictConfig):
     """
     Main entry point.
-    Runs the UI on the main thread and the Logic on a background thread.
     """
     try:
-        # 将 cfg 传给后台任务
-        # run() 会阻塞主线程，直到 UI 退出
         global_console.run(lambda: backend_worker(cfg))
     except KeyboardInterrupt:
         pass
 
 
 if __name__ == "__main__":
-    # 1. 配置 Matplotlib
     matplotlib.use("Agg")
 
-    # 2. 配置多进程
     try:
         multiprocessing.set_start_method("spawn", force=True)
     except RuntimeError:
@@ -215,5 +216,4 @@ if __name__ == "__main__":
 
     GlobalHydra.instance().clear()
 
-    # 4. 运行
     main()

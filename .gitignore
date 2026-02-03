@@ -71,3 +71,6 @@ robot_brain_system/conf/override
 *.pt
 *.tar*
 *.pkl
+
+
+docker/export

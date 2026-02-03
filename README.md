@@ -82,9 +82,9 @@ $(pwd)/env_assets/
 
 保存后确保无残留旧路径。
 
-## 启动方式（两种模式）
+## 启动方式与使用说明
 
-### 模式一：推荐（Client 自动启动 Server）—— 日常使用
+### 完整任务测试
 
 ```bash
 python scripts/run_robot_brain_system.py
@@ -93,28 +93,73 @@ python scripts/run_robot_brain_system.py
 Client 会自动通过 `./isaaclab.sh -p ...` 启动 Server 子进程并完成连接。  
 这是最简单、最稳定的方式，无需手动管理进程。
 
-### 模式二：手动启动 Server + Client —— 仅用于调试 Server 本身
+终端中将会启动一个 UI，其主要部分为日志输出窗口，显示系统运行状态与大模型对话内容，其最下方一行为输入框，可用于发送指令。
 
-如果你需要单独调试 `isaac_lab_server_shm.py`（例如加 print、查看仿真窗口、修改 warmup 逻辑等），请严格按以下两步操作：
+#### 终端指令
 
-**终端 1：手动启动纯仿真 Server**
+**系统命令：**
+- `/exit` 或 `/quit`：退出系统。
+- `/stop` 或 `/abort`：中止当前正在执行的任务。
+- `/reset`：重置整个仿真环境及系统状态。
+- `/help`：显示帮助信息。
+
+**调试与规划命令：**
+- `/plan` 或 `/ls`：显示当前 Brain 生成的任务执行计划与步骤。
+- `/del <idx>`：删除计划中指定索引 (`idx`) 的步骤。
+- `/reset_box [mode]`：重置箱子及扳手位置。`mode` 可选 `normal`（默认，适合抓取）或 `far`（远距离）。
+- `/reset_spanner`：仅重置扳手位置（用于模拟人为干扰）。
+
+**测试场景命令：**
+- `/scenes`：列出所有可用测试场景及当前状态。
+- `/scene <mode>`：切换测试场景并重置环境。可用模式：
+  - `move_box` (或 `1`)：移动箱子测试 - 只需调整箱子位置和朝向
+  - `open_box` (或 `2`)：开箱测试 - 重箱子已就位，按钮待按
+  - `grasp_spanner` (或 `3`)：抓取扳手测试 - 箱子已开，扳手在内
+  - `long_sequence` (或 `4`)：长序列测试 - 从移动箱子开始的完整流程
+  - `full_task`：完整任务（默认）
+- `/rerandom`：重新随机化当前场景（物体位置/朝向）。
+- `/execute [指令]`（别名 `/exec`, `/run`）：执行任务。留空使用当前场景的默认指令。
+
+**自然语言交互：**
+- **空闲状态 (IDLE)**：输入任何非指令文本将被视为 **新任务指令**，系统将开始规划并执行。
+- **执行状态 (EXECUTING)**：输入文本将被视为 **人类反馈 (Human Feedback)**，系统会立即打断当前动作并根据反馈进行重规划。
+- **介入状态 (INTERVENTION)**：当系统主动请求人工介入时，输入文本将作为回答传递给 Agent。
+
+#### 脚本可配置项
+
+- `task_instruction`：任务指令文本，默认为 `"请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"`，推荐使用默认指令进行测试。
+
+### 视觉感觉能力测试
+
 ```bash
-./isaaclab.sh -p robot_brain_system/launcher/isaac_lab_server_shm.py
-```
-Server 会创建 `/tmp/isaac.sock` 和共享内存 `isaac_shm`，然后卡在 `accept()` 等待 Client 连接。
-
-**终端 2：启动 Client 并关闭自动拉起功能**
-```bash
-python scripts/run_robot_brain_system.py simulator.auto_start=false
-```
-或在配置文件中强制覆盖：
-```bash
-python scripts/run_robot_brain_system.py +simulator.auto_start=false
+python scripts/run_imagepipeline.py
 ```
 
-- 手动模式下 **必须** 加 `simulator.auto_start=false`  
-- 否则会出现 “Address already in use” 或共享内存重复创建导致 Client 直接崩溃  
-- 两个进程使用的 socket 路径和共享内存名前缀必须一致（默认都是 `/tmp/isaac.sock` 和 `isaac_shm`）
+该脚本用于独立测试视觉模组（ImagePipeline），支持在仿真环境中通过指令测试目标提取、Mask 生成与 SAM2 追踪能力。
+
+#### 终端指令
+
+**基础测试：**
+- `test <description>`: 测试目标检测与分割（例如 `test red box`）。
+- `test <description> <cam>`: 在指定相机画面中测试（例如 `test spanner camera_left`）。
+- `update`: 更新当前目标的 Mask（需先运行 `test` 成功后）。
+- `track [N]`: 连续追踪 N 帧（默认 10 帧），测试时序稳定性。
+
+**场景与环境控制：**
+- `scenes`: 列出所有可用的测试场景。
+- `scene <name>`: 切换到指定测试场景（例如 `scene 1`）。
+- `rerandom`: 重新随机化当前场景（变换物体位置/光照等）。
+- `reset`: 重置环境到初始状态。
+
+**相机控制：**
+- `cameras`: 列出所有可用相机。
+- `cam <name>`: 切换当前视图的相机源。
+- `capture [cam]`: 保存当前相机帧截图。
+
+**其他：**
+- `status`: 显示当前 Pipeline 状态。
+- `clear`: 清除 Pipeline 内部状态。
+- `/exit` 或 `/quit`: 退出测试程序。
 
 
 ## 核心组件路径说明
@@ -147,7 +192,7 @@ python scripts/run_robot_brain_system.py +simulator.auto_start=false
 ```python
 # 在任意位置（技能、断点）快速查看
 env_proxy.scene.keys()                    # 当前场景物体
-env_proxy.peek_observation_buffer(n=10)   # 最近10帧观测
+env_proxy.peek_observation_buffer(n=10)   # 最近 10 帧观测
 system.state.status                       # 系统状态
 skill_executor.status                     # 当前技能状态
 ```

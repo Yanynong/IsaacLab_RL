@@ -215,7 +215,7 @@ def grasp_box(
     # 箱子在世界坐标系下相对末端的向量
     obj_vec_w = box_pos_w - ee_pos_w  # (B, 3)
 
-    # 将obj_vec_w从世界坐标系变换到ee_frame本体坐标系下
+    # 将 obj_vec_w 从世界坐标系变换到 ee_frame 本体坐标系下
     ee_quat_conj = torch.cat([ee_quat_w[:, :1], -ee_quat_w[:, 1:]], dim=1)  # (B, 4)
 
     # 将物体向量从世界坐标系转换到末端执行器坐标系
@@ -304,7 +304,20 @@ def put_box(
     height_threshold: float = 0.005,
     height_diff: float = 1.13,
 ) -> torch.Tensor:
+    # Auto-detect which box to check (box or heavy_box)
+    # If heavy_box is in valid range, use it; otherwise use box
     box: Articulation = env.scene[box_cfg.name]
+    if "heavy_box" in env.scene.articulations:
+        heavy_box: Articulation = env.scene["heavy_box"]
+
+        # Check if heavy_box is in valid position (not hidden)
+        heavy_pos = heavy_box.data.root_state_w[:, :3] - env.scene.env_origins[:, :3]
+        heavy_in_range = (heavy_pos[:, 0] > 0) & (
+            heavy_pos[:, 0] < 10
+        )  # x in reasonable range
+        if heavy_in_range[0].item():
+            box = heavy_box  # Use heavy_box instead
+
     desk: RigidObject = env.scene[desk_cfg.name]
     robot: Articulation = env.scene[robot_cfg.name]
 
@@ -336,7 +349,7 @@ def put_box(
     # h_ok = torch.ones(len(box_pos_relative), dtype=torch.bool)
 
     # print(
-    #     f"[put_box ]x_ok:{x_ok[0].item()}({box_pos_relative[:, 0].item():.2f}),y_ok:{y_ok[0].item()},h_ok:{h_ok[0].item()},yaw_ok:{yaw_ok[0].item()}:yaw={yaw_rad[0].item():.4f} (threshold={yaw_threshold})"
+    #     f"[put_box] x_ok:{x_ok[0].item()}({box_pos_relative[:, 0].item():.2f}), y_ok:{y_ok[0].item()}({box_pos_relative[:, 1].item():.2f}), h_ok:{h_ok[0].item()}({h_dist_desk_box[0].item():.3f}), yaw_ok:{yaw_ok[0].item()}:yaw={yaw_rad[0].item():.4f} (threshold={yaw_threshold})"
     # )
 
     put = x_ok & y_ok & h_ok & yaw_ok
@@ -382,7 +395,7 @@ def object_grasped(
     # 物体在世界坐标系下相对末端的向量
     obj_vec_w = object_pos_w - ee_pos_w  # (B, 3)
 
-    # 将obj_vec_w从世界坐标系变换到ee_frame本体坐标系下
+    # 将 obj_vec_w 从世界坐标系变换到 ee_frame 本体坐标系下
     ee_quat_conj = torch.cat([ee_quat_w[:, :1], -ee_quat_w[:, 1:]], dim=1)  # (B, 4)
 
     # 将物体向量从世界坐标系转换到末端执行器坐标系
@@ -443,9 +456,9 @@ def camera_rgbd(
     depth_scale: float = 10.0,  # 深度范围上限（单位：米）
 ) -> torch.Tensor:
     """
-    返回压缩后的RGBD张量 (B, 3, H, W, 4)，数据类型为uint16
-    - RGB通道：0-65535对应0-1
-    - Depth通道：0-65535对应0-depth_scale米
+    返回压缩后的 RGBD 张量 (B, 3, H, W, 4)，数据类型为 uint16
+    - RGB 通道：0-65535 对应 0-1
+    - Depth 通道：0-65535 对应 0-depth_scale 米
     """
     # 获取相机对象
     cameras = {
@@ -460,7 +473,7 @@ def camera_rgbd(
 
     def compress_to_uint16(rgb: torch.Tensor, depth: torch.Tensor) -> torch.Tensor:
         """
-        压缩数据到uint16:
+        压缩数据到 uint16:
         - RGB: [0,1] -> [0,65535]
         - Depth: [0,depth_scale] -> [0,65535]
         """

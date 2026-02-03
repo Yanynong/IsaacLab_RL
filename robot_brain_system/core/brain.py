@@ -1720,8 +1720,8 @@ class QwenVLBrain:
             "- `params`: Parameters for the skill\n\n"
             "DO NOT USE any placeholder values in the JSON.\n"
             "BEFORE JSON CONTENT, include a brief explanation of your reasoning including your analysis of the scene and task.\n\n"
-            "**Example Response (normal case):**\n"
-            "reasoning: The task requires opening a red toolbox and retrieving a yellow wrench. The toolbox is already fully inside the green marker frame, but its current orientation is facing forward, not toward the right-side robot arm as required by the `open_box` skill. Therefore, the first step must be to reorient the box using `move_box_to_suitable_position` so that the yellow button faces the robot. After that, the box can be opened, the wrench grasped, and finally handed over.\n"
+            "**Example 1:**\n"
+            "reasoning: The task is to rotate the red toolbox on the table so that the button faces the robot arm, then press the yellow button to open the toolbox, retrieve the yellow wrench from inside, and hand it to the palm. The toolbox is already fully inside the green marker frame. However, checking the button's location: the robot arm is on the right side of the image. The toolbox is rectangular with multiple faces - front (facing down/viewer), back, left side, right side (facing robot), top, and bottom. Looking at the image, the yellow button is located on the FRONT face of the toolbox (the long edge facing toward the viewer/bottom of image), NOT on the right-side narrow edge facing the robot. The `open_box` skill requires the button to be on the right-side face (the narrow edge closest to the robot arm on the right). Therefore, the box needs to be rotated 90 degrees using `move_box_to_suitable_position` first. After that, the box can be opened, the wrench grasped, and finally handed over.\n"
             "```json\n"
             "[\n"
             '    {"step": 1, "method": "move_box_to_suitable_position", "params": {}},\n'
@@ -1730,7 +1730,7 @@ class QwenVLBrain:
             '    {"step": 4, "method": "move_to_target_object", "params": {"target_object": "hand"}}\n'
             "]\n"
             "```\n"
-            "\n**Example Response (cannot start, requires human help):**\n"
+            "\n**Example 2:**\n"
             "reasoning: The task asks to grasp the tool, but the scene shows an empty workspace (no container or tool present). We must first request human help to place the items, then replan after feedback.\n"
             "```json\n"
             "[\n"

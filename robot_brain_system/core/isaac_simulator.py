@@ -450,8 +450,9 @@ class IsaacSimulator:
             self._cleanup_process()
             return False
 
-    def _cleanup_process(self):
-        """Clean up all resources."""
+    def _cleanup_resources(self):
+        """Clean up resources after graceful shutdown (no process killing)."""
+        # Close socket
         if self.socket:
             try:
                 self.socket.close()
@@ -459,46 +460,117 @@ class IsaacSimulator:
                 pass
             self.socket = None
 
+        # Remove socket file
         if self.socket_path and os.path.exists(self.socket_path):
             try:
                 os.unlink(self.socket_path)
             except Exception:
                 pass
 
+        # Clean up shared memory
+        self.shm_manager.close()
+
+        # Remove config file
+        if self._config_file and os.path.exists(self._config_file):
+            try:
+                os.unlink(self._config_file)
+            except Exception:
+                pass
+
+        # Clear process reference (already exited gracefully)
+        self.process = None
+        self.is_running = False
+        self.is_initialized = False
+
+    def _cleanup_process(self):
+        """Forcefully clean up all resources and kill subprocess if needed."""
+        global_console.log(
+            "isaacsim",
+            "[IsaacSimulator] Force cleanup initiated...",
+        )
+
+        # Close socket
+        if self.socket:
+            try:
+                self.socket.close()
+            except Exception:
+                pass
+            self.socket = None
+
+        # Remove socket file
+        if self.socket_path and os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except Exception:
+                pass
+
+        # Kill subprocess if still running
         if self.process:
             try:
+                poll_result = self.process.poll()
                 global_console.log(
                     "isaacsim",
-                    f"[IsaacSimulator] Cleaning up subprocess pid={self.process.pid}, poll={self.process.poll()}",
+                    f"[IsaacSimulator] Force cleanup subprocess pid={self.process.pid}, poll={poll_result}",
                 )
-            except Exception:
-                pass
 
-            try:
-                pgid = os.getpgid(self.process.pid)
-                os.killpg(pgid, signal.SIGTERM)
-                self.process.wait(timeout=5)
-            except Exception:
-                try:
-                    pgid = os.getpgid(self.process.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except Exception:
+                # Only try to kill if process is still running
+                if poll_result is None:
+                    try:
+                        # First try SIGTERM with longer timeout for Isaac Sim
+                        pgid = os.getpgid(self.process.pid)
+                        global_console.log(
+                            "isaacsim",
+                            f"[IsaacSimulator] Sending SIGTERM to process group {pgid}...",
+                        )
+                        os.killpg(pgid, signal.SIGTERM)
+
+                        # Wait up to 10 seconds for graceful shutdown
+                        self.process.wait(timeout=10)
+                        global_console.log(
+                            "isaacsim",
+                            f"[IsaacSimulator] Process terminated with SIGTERM, exit code: {self.process.poll()}",
+                        )
+                    except subprocess.TimeoutExpired:
+                        # If SIGTERM didn't work, use SIGKILL
+                        global_console.log(
+                            "isaacsim",
+                            "[IsaacSimulator] SIGTERM timeout, sending SIGKILL...",
+                        )
+                        try:
+                            pgid = os.getpgid(self.process.pid)
+                            os.killpg(pgid, signal.SIGKILL)
+                            self.process.wait(timeout=5)
+                            global_console.log(
+                                "isaacsim",
+                                f"[IsaacSimulator] Process killed with SIGKILL, exit code: {self.process.poll()}",
+                            )
+                        except Exception as e:
+                            global_console.log(
+                                "isaacsim",
+                                f"[IsaacSimulator] Failed to kill subprocess: {e}",
+                            )
+                    except ProcessLookupError:
+                        global_console.log(
+                            "isaacsim",
+                            "[IsaacSimulator] Process already terminated",
+                        )
+                else:
                     global_console.log(
-                        "isaacsim", "[IsaacSimulator] Failed to kill subprocess pgid"
+                        "isaacsim",
+                        f"[IsaacSimulator] Process already exited with code {poll_result}",
                     )
-
-            try:
+            except Exception as e:
                 global_console.log(
                     "isaacsim",
-                    f"[IsaacSimulator] Subprocess exit code after cleanup: {self.process.poll()}",
+                    f"[IsaacSimulator] Exception during process cleanup: {e}",
                 )
-            except Exception:
-                pass
+
             self.process = None
 
         # Clean up shared memory
         self.shm_manager.close()
 
+        # Remove config file
         if self._config_file and os.path.exists(self._config_file):
             try:
                 os.unlink(self._config_file)
@@ -507,6 +579,11 @@ class IsaacSimulator:
 
         self.is_running = False
         self.is_initialized = False
+
+        global_console.log(
+            "isaacsim",
+            "[IsaacSimulator] Force cleanup completed",
+        )
 
     def shutdown(self):
         """Stop the Isaac simulation subprocess."""
@@ -523,28 +600,57 @@ class IsaacSimulator:
                     "isaacsim",
                     f"[IsaacSimulator] Shutdown called with pid={self.process.pid}, poll={self.process.poll()}",
                 )
+
+            # Step 1: Send shutdown command to server
             if self.socket:
-                self._send_message({"command": "shutdown"})
-                # Wait for acknowledgment
                 try:
+                    self._send_message({"command": "shutdown"})
+                    global_console.log(
+                        "isaacsim",
+                        "[IsaacSimulator] Shutdown command sent, waiting for acknowledgment...",
+                    )
+
+                    # Wait for acknowledgment
                     self.socket.settimeout(10)
                     ack = self._receive_message()
                     global_console.log(
                         "isaacsim",
-                        f"[IsaacSimulator] Shutdown acknowledged by subprocess: {ack}",
+                        f"[IsaacSimulator] Shutdown acknowledged: {ack}",
                     )
                 except socket.timeout:
                     global_console.log(
                         "isaacsim",
-                        "[IsaacSimulator] No shutdown acknowledgment from subprocess.",
+                        "[IsaacSimulator] Warning: No shutdown acknowledgment received (timeout).",
                     )
                 except Exception as e:
                     global_console.log(
                         "isaacsim",
-                        f"[IsaacSimulator] Error receiving shutdown ack: {e}",
+                        f"[IsaacSimulator] Warning: Error receiving shutdown ack: {e}",
                     )
 
-            self._cleanup_process()
+            # Step 2: Wait for server process to terminate gracefully
+            if self.process:
+                global_console.log(
+                    "isaacsim",
+                    "[IsaacSimulator] Waiting for server process to exit gracefully (15s timeout)...",
+                )
+                try:
+                    exit_code = self.process.wait(timeout=15)
+                    global_console.log(
+                        "isaacsim",
+                        f"[IsaacSimulator] Server process exited gracefully with code {exit_code}",
+                    )
+                except subprocess.TimeoutExpired:
+                    global_console.log(
+                        "isaacsim",
+                        "[IsaacSimulator] Warning: Server did not exit in time, forcing termination...",
+                    )
+                    # Now use forced cleanup
+                    self._cleanup_process()
+                    return
+
+            # Step 3: Clean up resources after graceful exit
+            self._cleanup_resources()
             global_console.log(
                 "isaacsim", "[IsaacSimulator] Simulation shutdown completed."
             )
@@ -743,16 +849,37 @@ class IsaacSimulator:
             )
         return None
 
-    def reset_env(self, scene_name: str | None = None) -> bool:
+    def reset_env(
+        self, scene_name: str | None = None, scene_mode: str | None = None
+    ) -> bool:
         """Reset the simulation environment(s).
 
         Args:
             scene_name: Optional test scene name for visual test environments.
                        ("red_box", "spanner", "hand") or None for default behavior.
+            scene_mode: Optional test scene mode for test scenarios.
+                       ("full_task", "move_box", "open_box", "grasp_spanner", "long_sequence")
         """
         cmd = {"command": "reset_env"}
         if scene_name is not None:
             cmd["scene_name"] = scene_name
+        if scene_mode is not None:
+            cmd["scene_mode"] = scene_mode
+        response = self._send_command_and_recv(cmd)
+        if response and response.get("success"):
+            return True
+        return False
+
+    def set_test_scene_mode(self, mode: str) -> bool:
+        """设置测试场景模式
+
+        Args:
+            mode: 场景模式 ("full_task", "move_box", "open_box", "grasp_spanner", "long_sequence")
+
+        Returns:
+            bool: 是否设置成功
+        """
+        cmd = {"command": "set_test_scene_mode", "mode": mode}
         response = self._send_command_and_recv(cmd)
         if response and response.get("success"):
             return True

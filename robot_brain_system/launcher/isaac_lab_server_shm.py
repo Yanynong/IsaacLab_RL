@@ -14,7 +14,6 @@ import socket
 import struct
 import sys
 import time
-import traceback
 from typing import Any, Dict, Optional
 from multiprocessing import shared_memory
 
@@ -566,6 +565,8 @@ def main():
                         # Reset environment
                         # 可选：设置测试场景（用于 visual test 环境）
                         scene_name = command_data.get("scene_name")
+                        scene_mode = command_data.get("scene_mode")
+
                         if scene_name is not None:
                             try:
                                 from isaaclab_tasks.manager_based.manipulation.move_rot_0923.mdp.visual_test_events import (
@@ -576,7 +577,51 @@ def main():
                             except ImportError:
                                 pass  # 不是 visual test 环境，忽略
 
+                        # 设置测试场景模式（用于基础操作指令测试）
+                        if scene_mode is not None:
+                            try:
+                                from isaaclab_tasks.manager_based.manipulation.move_rot_0923.mdp.ur5_move_events import (
+                                    set_test_scene_mode,
+                                )
+
+                                set_test_scene_mode(scene_mode)
+                            except ImportError:
+                                pass  # 模块未找到，忽略
+
                         current_obs, info = env.reset()
+
+                        # 如果设置了 scene_mode，在 reset 后应用场景预设
+                        if scene_mode is not None:
+                            try:
+                                from isaaclab_tasks.manager_based.manipulation.move_rot_0923.mdp.ur5_move_events import (
+                                    setup_scene_by_mode,
+                                )
+
+                                env_ids = torch.tensor([0], device=_env.device)
+                                setup_scene_by_mode(_env, env_ids)
+
+                                # 步进几帧让物理稳定
+                                for _ in range(5):
+                                    env.step(
+                                        torch.zeros(
+                                            (
+                                                _env.num_envs,
+                                                _env.action_manager.total_action_dim,
+                                            ),
+                                            device=_env.device,
+                                            dtype=torch.float32,
+                                        )
+                                    )
+
+                                # 重新获取 observation
+                                current_obs = _env.observation_manager.compute()
+                            except ImportError:
+                                pass
+                            except Exception as e:
+                                print(
+                                    f"[IsaacLabServer] Warning: setup_scene_by_mode failed: {e}"
+                                )
+
                         obs_payload = _prepare_observation(current_obs)
                         shm_manager.write_observation(obs_payload)
                         send_message(client_sock, {"success": True})
@@ -654,6 +699,26 @@ def main():
                                         "error": f"Object '{obj_name}' not found",
                                     },
                                 )
+                        except Exception as e:
+                            send_message(
+                                client_sock, {"success": False, "error": str(e)}
+                            )
+
+                    elif cmd == "set_test_scene_mode":
+                        # 设置测试场景模式（不重置环境）
+                        mode = command_data.get("mode")
+                        try:
+                            from isaaclab_tasks.manager_based.manipulation.move_rot_0923.mdp.ur5_move_events import (
+                                set_test_scene_mode,
+                            )
+
+                            set_test_scene_mode(mode)
+                            send_message(client_sock, {"success": True, "mode": mode})
+                        except ImportError as e:
+                            send_message(
+                                client_sock,
+                                {"success": False, "error": f"Module not found: {e}"},
+                            )
                         except Exception as e:
                             send_message(
                                 client_sock, {"success": False, "error": str(e)}

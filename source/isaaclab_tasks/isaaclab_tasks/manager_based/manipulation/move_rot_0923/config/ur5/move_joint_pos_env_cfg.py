@@ -29,14 +29,13 @@ class EventCfg:
     """Configuration for events. x
     事件触发器"""
 
-    # 随机化UR5机械臂的关节状态
+    # 随机化 UR5 机械臂的关节状态
     randomize_ur5_joint_state = EventTerm(
         func=ur5_move_events.randomize_joint_by_gaussian_offset,
         mode="reset",
         params={
             "mean": 0.0,
             "std": 0.02,
-            # "std": 0.5,
             "asset_cfg": SceneEntityCfg("robot"),
         },
     )
@@ -46,13 +45,6 @@ class EventCfg:
         func=ur5_move_events.randomize_object_pose,
         mode="reset",
         params={
-            # "pose_range": {
-            #     "x": (1.15 + 0.05, 1.28 - 0.05),
-            #     "y": (-3.48 + 0.03, -3.4 - 0.03),
-            #     "z": (2.9, 2.9),
-            #     # "yaw": (-0.1, 0.1),
-            #     "yaw": (-1.67 + 0.08, -1.47 - 0.08),
-            # },
             "pose_range": {
                 "x": (1.28, 1.28),
                 "y": (-3.4, -3.4),
@@ -92,7 +84,7 @@ class EventCfg:
             "asset_cfgs": [SceneEntityCfg("alice")],
         },
     )
-    # 重置时将箱子关节置0
+    # 重置时将箱子关节置 0
     reset_boxjoint_position = EventTerm(
         func=ur5_move_events.set_boxjoint_pose,
         mode="reset",

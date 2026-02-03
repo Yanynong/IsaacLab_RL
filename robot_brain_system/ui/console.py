@@ -10,9 +10,10 @@ from typing import Optional, Callable
 
 from robot_brain_system.utils.logging_utils import silence_terminal_logging
 
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
+from textual.binding import Binding
 from textual.widgets import Footer, Input, Label, Static
-from textual.containers import Container
+from textual.containers import Container, VerticalScroll, Vertical
 
 from textual.widgets import RichLog
 from rich.text import Text
@@ -67,6 +68,70 @@ class InterventionDialog(Static):
         )
 
 
+class InfoDialog(Static):
+    """A dialog box for displaying read-only information (help, scenes, etc.)."""
+
+    DEFAULT_CSS = """
+    InfoDialog {
+        layer: dialog;
+        width: 96%;
+        height: auto;
+        max-height: 90%;
+        margin: 1 1;
+        padding: 1 1;
+        background: #1a1a2e;
+        border: round #16213e;
+        content-align: left top;
+    }
+    
+    InfoDialog #info-title {
+        dock: top;
+        width: 100%;
+        height: auto;
+        color: #00ff88;
+        text-align: center;
+        text-style: bold;
+        padding: 0 0 1 0;
+    }
+    
+    InfoDialog #info-scroll {
+        width: 100%;
+        height: 1fr;
+    }
+    
+    InfoDialog #info-content {
+        width: 100%;
+        color: #e0e0e0;
+        padding: 0 1;
+    }
+    
+    InfoDialog #info-hint {
+        dock: bottom;
+        width: 100%;
+        height: auto;
+        padding: 1 0 0 0;
+        color: #888888;
+        text-align: center;
+        text-style: italic;
+    }
+    """
+
+    def __init__(self, title: str = "Information", content: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self.title = title
+        self.content = content
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog-container"):
+            yield Static(f"[bold]{self.title}[/bold]", id="info-title")
+            with VerticalScroll(id="info-scroll"):
+                yield Static(Text(self.content, no_wrap=True), id="info-content")
+            yield Static(
+                "Press ESC to close",
+                id="info-hint",
+            )
+
+
 class RobotBrainApp(App):
     CSS = """
     Screen { layout: vertical; }
@@ -91,7 +156,12 @@ class RobotBrainApp(App):
     Input { dock: bottom; height: 3; border: solid #00ff00; }
     """
 
-    BINDINGS = [("ctrl+c", "quit", "Quit")]
+    BINDINGS = [
+        ("ctrl+c", "quit", "Quit"),
+        ("escape", "close_info_dialog", "Close Info"),
+        ("alt+p", "command_palette", "Palette"),
+        Binding("ctrl+p", "noop", "", show=False, priority=True),
+    ]
 
     def compose(self) -> ComposeResult:
         yield Label("Initializing System...", id="status_bar")
@@ -100,15 +170,83 @@ class RobotBrainApp(App):
                 id="log_view", highlight=True, markup=True, max_lines=10000, wrap=True
             )
         yield Input(placeholder="Type command here...", id="input_box")
-        yield Footer()
+        yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
         self.title = "Robot Brain Console"
         self.set_interval(0.1, self.poll_logs_from_queue)
         self.set_interval(0.5, self.update_status_bar)
         self.set_interval(0.2, self.check_intervention_request)
+        self.set_interval(0.2, self.check_info_dialog_request)
         self.query_one(Input).focus()
         self.query_one(RichLog).auto_scroll = False
+
+    def action_close_info_dialog(self) -> None:
+        """Close any visible info dialog when ESC is pressed."""
+        try:
+            dialog = self.query_one("#info_dialog", InfoDialog)
+            dialog.remove()
+            if _UI_INSTANCE:
+                _UI_INSTANCE.log("debug", "[UI] Info dialog closed by ESC")
+        except:
+            pass  # No dialog to close
+
+    def action_noop(self) -> None:
+        """No-op action used to override default bindings."""
+        return
+
+    def _enqueue_command(self, command: str) -> None:
+        if not _UI_INSTANCE:
+            return
+        _UI_INSTANCE.log("user", f"> {command}")
+        _UI_INSTANCE.input_queue.put(command)
+
+    def _submit_command(self, command: str) -> None:
+        self._enqueue_command(command)
+
+    def get_system_commands(self, screen):
+        """Add Robot Brain commands to the command palette."""
+        yield from super().get_system_commands(screen)
+
+        yield SystemCommand(
+            "Help", "显示命令帮助", lambda: self._submit_command("/help")
+        )
+        yield SystemCommand(
+            "Scenes", "列出可用测试场景", lambda: self._submit_command("/scenes")
+        )
+        yield SystemCommand(
+            "Scene: move_box",
+            "切换到 move_box 测试",
+            lambda: self._submit_command("/scene move_box"),
+        )
+        yield SystemCommand(
+            "Scene: open_box",
+            "切换到 open_box 测试",
+            lambda: self._submit_command("/scene open_box"),
+        )
+        yield SystemCommand(
+            "Scene: grasp_spanner",
+            "切换到 grasp_spanner 测试",
+            lambda: self._submit_command("/scene grasp_spanner"),
+        )
+        yield SystemCommand(
+            "Scene: long_sequence",
+            "切换到 long_sequence 测试",
+            lambda: self._submit_command("/scene long_sequence"),
+        )
+        yield SystemCommand(
+            "Scene: full_task",
+            "切换到 full_task 测试",
+            lambda: self._submit_command("/scene full_task"),
+        )
+        yield SystemCommand(
+            "Rerandom Scene",
+            "重新随机化当前场景",
+            lambda: self._submit_command("/rerandom"),
+        )
+        yield SystemCommand(
+            "Reset", "完整重置系统", lambda: self._submit_command("/reset")
+        )
 
     def poll_logs_from_queue(self) -> None:
         if not _UI_INSTANCE:
@@ -176,6 +314,34 @@ class RobotBrainApp(App):
                     "error", f"[UI] Error in check_intervention_request: {e}"
                 )
 
+    def check_info_dialog_request(self) -> None:
+        """Check if there's an info dialog request (help, scenes, etc.)."""
+        if not _UI_INSTANCE:
+            return
+        try:
+            while not _UI_INSTANCE.info_dialog_queue.empty():
+                info_data = _UI_INSTANCE.info_dialog_queue.get_nowait()
+                # 从字典中提取 title 和 content
+                title = info_data.get("title", "Information")
+                content = info_data.get("content", "")
+
+                # 先移除旧的 info dialog（如果有）
+                try:
+                    old_dialog = self.query_one("#info_dialog", InfoDialog)
+                    old_dialog.remove()
+                except:
+                    pass
+                # 创建新的 info dialog
+                dialog = InfoDialog(title, content, id="info_dialog")
+                self.mount(dialog)
+                if _UI_INSTANCE:
+                    _UI_INSTANCE.log("debug", f"[UI] Mounted info dialog: {title}")
+        except Exception as e:
+            if _UI_INSTANCE:
+                _UI_INSTANCE.log(
+                    "error", f"[UI] Error in check_info_dialog_request: {e}"
+                )
+
     def update_status_bar(self) -> None:
         if not _UI_INSTANCE or not _UI_INSTANCE.status_callback:
             return
@@ -194,12 +360,7 @@ class RobotBrainApp(App):
         val = message.value.strip()
         if not val:
             return
-        if _UI_INSTANCE:
-            _UI_INSTANCE.log("user", f"> {val}")
-            if val in ["/exit", "/quit"]:
-                self.exit()
-                return
-            _UI_INSTANCE.input_queue.put(val)
+        self._enqueue_command(val)
         message.input.value = ""
 
 
@@ -216,6 +377,9 @@ class ConsoleUI:
         self.intervention_hide_queue = (
             queue.Queue()
         )  # Queue for hiding intervention dialog
+        self.info_dialog_queue = (
+            queue.Queue()
+        )  # Queue for showing info dialogs (help, scenes, etc.)
         self.status_callback: Optional[Callable[[], dict]] = None
         self.shutdown_callback: Optional[Callable[[], None]] = None
         self.app: Optional[RobotBrainApp] = None
@@ -331,6 +495,16 @@ class ConsoleUI:
     def hide_intervention_dialog(self):
         """Hide the intervention dialog."""
         self.intervention_hide_queue.put(True)
+
+    def show_info_dialog(self, content: str, title: str = "Information"):
+        """
+        Display an informational dialog with the given content.
+
+        Args:
+            content: The text content to display in the dialog
+            title: The title of the dialog (default: "Information")
+        """
+        self.info_dialog_queue.put({"title": title, "content": content})
 
     def start(self):
         pass

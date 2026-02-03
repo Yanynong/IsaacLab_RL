@@ -5,6 +5,41 @@ defaults:
   - _self_
   - override: buaa
 
+# 任务执行配置
+task:
+  auto_start: false  # 启动后是否自动执行任务 (true: 自动执行，false: 等待用户命令)
+  default_instruction: "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"
+  test_mode: "full_task"  # 测试场景模式: full_task, move_box, open_box, grasp_spanner, long_sequence
+
+# 测试场景配置
+test_scenes:
+  # 基础测试场景超时设置（秒）
+  basic_scene_timeout: 300.0
+  
+  basic_scenes:
+    - move_box
+    - open_box
+    - grasp_spanner
+    
+  scene_to_skill:
+    move_box: move_box_to_suitable_position
+    open_box: open_box
+    grasp_spanner: grasp_spanner
+  
+  scene_display_names:
+    move_box: "移动箱子"
+    open_box: "打开箱子"
+    grasp_spanner: "抓取扳手"
+    long_sequence: "长序列"
+    full_task: "完整任务"
+  
+  default_instructions:
+    move_box: "将桌面的红色工具箱摆放至按钮正对机械臂的位置"
+    open_box: "按下黄色按钮打开红色工具箱"
+    grasp_spanner: "从红色工具箱中取出扳手"
+    long_sequence: "将桌面的红色工具箱摆放至按钮正对机械臂的位置，然后按下黄色按钮打开工具箱，从工具箱中取出扳手"
+    full_task: "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"
+
 monitoring:
   log_level: "INFO"
   log_dir: "logs/robot_brain_system_${now:%Y%m%d-%H%M%S}"
@@ -17,6 +52,9 @@ skills:
     visualize: false
     debug_save: false
     banned_cameras: ["camera_wrist", "camera_side","camera_top"]
+    model_name: custom_model
+    api_key: "123"
+    base_url: "http://127.0.0.1:8000/v1"
   open_box:
     success_item: "box_open"
   grasp_spanner:
