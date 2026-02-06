@@ -413,7 +413,8 @@ class IsaacSimulator:
                 sys.stdout = _ui_stdout
                 sys.stderr = _ui_stderr
 
-            self.shm_manager.connect_buffers()
+            # NOTE: connect_buffers() 已在上面的 try 块中调用，不再重复调用
+            # 之前的 bug: 双重调用导致第一组 SharedMemory 句柄泄漏
             global_console.log(
                 "isaacsim", "[IsaacSimulator] Connected to shared memory"
             )

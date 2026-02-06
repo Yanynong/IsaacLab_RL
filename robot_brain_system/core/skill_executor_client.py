@@ -365,6 +365,17 @@ class SkillExecutorClient:
         self.current_skill_name = None
         self.current_skill_params = None
 
+    def clear_preaction_skills(self):
+        """Clear preaction skills list to release GPU memory (e.g. ObjectTracking models).
+        
+        Should be called on system reset to prevent GPU memory leak from
+        accumulated PREACTION skill instances holding SAM2/CUTIE models.
+        """
+        if self.preaction_skills:
+            self.print(f"[SkillExecutorClient] Clearing {len(self.preaction_skills)} preaction skills")
+            self.preaction_skills.clear()
+        self.preaction_skills = []
+
     def _start_execution_thread(self):
         """Start the auto-execution thread for skill."""
         if self.execution_thread and self.execution_thread.is_alive():

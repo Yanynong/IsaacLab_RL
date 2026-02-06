@@ -249,7 +249,7 @@ class ImagePipelineAutoTest:
             )
 
         # 文本格式
-        with open(stats_file, "w") as f:
+        with open(stats_file, "w", encoding="utf-8") as f:
             stats = results["statistics"]
             total = results["num_tests"]
             f.write(f"Scene: {results['scene']}\n")

@@ -557,22 +557,23 @@ class EnvProxy:
         if obs is not None:
             # Automatically buffer observation (thread-safe)
             with self._obs_buffer_lock:
-                # 注意：不要修改返回给 Skill 的原始 obs，因为 Skill 可能需要 GPU 张量进行计算
+                # FIX: 只对 buffer 存储 CPU 拷贝，避免持有 GPU 张量引用导致显存泄漏
+                # 之前的 bug: deepcopy(obs) 后 obs_for_buffer 从未使用，buffer_entry 存的是原始 GPU obs
                 obs_for_buffer = deepcopy(obs)
                 if hasattr(obs_for_buffer, "data"):
                     obs_for_buffer.data = move_to_cpu(obs_for_buffer.data)
 
-                buffer_entry = {"time": time.time(), "obs": obs}
+                buffer_entry = {"time": time.time(), "obs": obs_for_buffer}
                 # Optionally remove image data to save memory
                 if (
                     not self._store_images
-                    and hasattr(obs, "data")
-                    and isinstance(obs.data, dict)
+                    and hasattr(obs_for_buffer, "data")
+                    and isinstance(obs_for_buffer.data, dict)
                 ):
                     # Create a shallow copy and remove large image keys
                     filtered_data = {
                         k: v
-                        for k, v in obs.data.items()
+                        for k, v in obs_for_buffer.data.items()
                         if not (
                             k.startswith("rgb")
                             or k.startswith("depth")

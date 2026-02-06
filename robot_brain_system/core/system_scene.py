@@ -88,20 +88,27 @@ class SceneMixin:
         scenes_info = """
  测试场景列表
 ------------------------------------------------------------------
- 基础操作指令测试：
+ 基础操作指令测试（技能完成即成功，超时 5 分钟）：
    /scene move_box      - 调整箱子位置（成功条件：lift_eef）
    /scene open_box      - 按下按钮开箱（成功条件：box_open）
    /scene grasp_spanner - 抓取扳手（成功条件：leave_spanner）
 
- 长序列任务测试：
-   /scene long_sequence - 连续 3 阶段（由 agent 判断）
+ 长序列任务测试（技能完成即成功，超时 15 分钟）：
+   /scene long_sequence - 连续 3 阶段（成功条件：grasp_spanner 完成）
 
- 完整任务测试：
+ 完整任务测试（Agent 自主判断完成，超时 15 分钟）：
    /scene full_task     - 4 阶段完整任务（由 agent 判断）
+
+ AutoTest 自动测试：
+   /autotest move_box 10      - 单场景测试 10 次
+   /autotest long_sequence 5  - 长序列测试 5 次
+   /autotest full_task 3      - 完整任务测试 3 次
+   /autotest all 10           - 所有基础场景各 10 次
 
  其他命令：
    /rerandom            - 重新随机化当前场景
    /reset               - 完整重置系统
+   /stop_autotest       - 停止自动测试
 """
         current = getattr(self, "current_test_scene", None) or "full_task"
         scenes_info += f"\n当前场景：{current}"

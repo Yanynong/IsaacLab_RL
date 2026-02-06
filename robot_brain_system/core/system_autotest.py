@@ -80,7 +80,11 @@ class AutotestMixin:
                     # 根据设计，两层架构已足够：
                     # - Layer 1: Skill 的 "finished" / "timeout"
                     # - Layer 2: Server 的 skill_success
-                    timeout = self.basic_scene_timeout + 10  # 留一点余量
+                    # 使用场景特定超时配置
+                    scene_timeouts = test_scenes_config.get("scene_timeouts", {})
+                    timeout = (
+                        scene_timeouts.get(scene_name, self.basic_scene_timeout) + 10
+                    )  # 留一点余量
                     wait_start = time.time()
                     while self.state.status != SystemStatus.IDLE:
                         if time.time() - wait_start > timeout:
@@ -90,39 +94,79 @@ class AutotestMixin:
                             break
                         time.sleep(0.5)
 
-                    # 4. 判断结果：简化为两层检测
-                    # 根据设计文档，只需检查 Skill 的最终状态
-                    if test_result["status"] == "UNKNOWN":
-                        # 检查最后一个技能的状态
-                        if self.state.skill_history:
-                            last_skill = self.state.skill_history[-1]
-                            last_result = last_skill.get("result", "UNKNOWN")
+                    # 4. 判断结果
+                    # 区分 basic_scenes 和 full_task_scenes 的判断逻辑
+                    full_task_scenes = test_scenes_config.get("full_task_scenes", [])
 
-                            if last_result is None:
-                                # 还在运行（不应该发生）
-                                test_result["status"] = "UNKNOWN"
-                            elif last_result.upper() == "COMPLETED":
-                                # 两层中的任一都返回完成
-                                test_result["status"] = "SUCCESS"
-                            elif last_result.upper() == "TIMEOUT":
-                                # Skill 报告超时（表示失败）
-                                test_result["status"] = "FAILED"
-                                test_result["error_message"] = "Skill timeout"
-                            elif last_result.upper() == "FAILED":
-                                # Skill 报告失败
-                                test_result["status"] = "FAILED"
-                                test_result["error_message"] = last_skill.get(
-                                    "status_info", "Skill failed"
+                    if test_result["status"] == "UNKNOWN":
+                        if scene_name in full_task_scenes:
+                            # full_task 场景：需要检查所有 skills 是否都完成
+                            # 判断依据：Brain 无待执行任务，所有 skill 都 COMPLETED
+                            if self.state.skill_history:
+                                all_completed = all(
+                                    s.get("result", "").upper() == "COMPLETED"
+                                    for s in self.state.skill_history
                                 )
-                            elif last_result.upper() == "INTERRUPTED":
-                                # 被中断
-                                test_result["status"] = "FAILED"
-                                test_result["error_message"] = "Interrupted"
+                                any_failed = any(
+                                    s.get("result", "").upper()
+                                    in ["FAILED", "TIMEOUT", "INTERRUPTED"]
+                                    for s in self.state.skill_history
+                                )
+
+                                if all_completed and len(self.state.skill_history) > 0:
+                                    test_result["status"] = "SUCCESS"
+                                    test_result["error_message"] = (
+                                        f"完成 {len(self.state.skill_history)} 个技能"
+                                    )
+                                elif any_failed:
+                                    test_result["status"] = "FAILED"
+                                    # 找到第一个失败的 skill
+                                    for s in self.state.skill_history:
+                                        if s.get("result", "").upper() in [
+                                            "FAILED",
+                                            "TIMEOUT",
+                                            "INTERRUPTED",
+                                        ]:
+                                            test_result["error_message"] = (
+                                                f"技能 {s.get('name')} 失败: {s.get('status_info', 'Unknown')}"
+                                            )
+                                            break
+                                else:
+                                    test_result["status"] = "UNKNOWN"
                             else:
-                                test_result["status"] = "UNKNOWN"
+                                test_result["status"] = "FAILED"
+                                test_result["error_message"] = "No skill executed"
                         else:
-                            test_result["status"] = "FAILED"
-                            test_result["error_message"] = "No skill executed"
+                            # basic_scenes：只需检查最后一个技能的状态
+                            if self.state.skill_history:
+                                last_skill = self.state.skill_history[-1]
+                                last_result = last_skill.get("result", "UNKNOWN")
+
+                                if last_result is None:
+                                    # 还在运行（不应该发生）
+                                    test_result["status"] = "UNKNOWN"
+                                elif last_result.upper() == "COMPLETED":
+                                    # 两层中的任一都返回完成
+                                    test_result["status"] = "SUCCESS"
+                                elif last_result.upper() == "TIMEOUT":
+                                    # Skill 报告超时（表示失败）
+                                    test_result["status"] = "FAILED"
+                                    test_result["error_message"] = "Skill timeout"
+                                elif last_result.upper() == "FAILED":
+                                    # Skill 报告失败
+                                    test_result["status"] = "FAILED"
+                                    test_result["error_message"] = last_skill.get(
+                                        "status_info", "Skill failed"
+                                    )
+                                elif last_result.upper() == "INTERRUPTED":
+                                    # 被中断
+                                    test_result["status"] = "FAILED"
+                                    test_result["error_message"] = "Interrupted"
+                                else:
+                                    test_result["status"] = "UNKNOWN"
+                            else:
+                                test_result["status"] = "FAILED"
+                                test_result["error_message"] = "No skill executed"
 
                 except Exception as e:
                     test_result["status"] = "ERROR"
@@ -279,8 +323,10 @@ class AutotestMixin:
             self.console.log(
                 "error",
                 "用法：/autotest <scene_name> <num_tests>\n"
-                "示例：/autotest move_box 100\n"
-                "     /autotest all 50  (对所有基础场景各测试 50 次)",
+                "示例：/autotest move_box 100      (基础场景测试)\n"
+                "     /autotest long_sequence 10  (长序列测试，超时 15 分钟)\n"
+                "     /autotest full_task 5       (完整任务测试，超时 15 分钟)\n"
+                "     /autotest all 50            (对所有基础场景各测试 50 次)",
             )
             return
 
@@ -295,13 +341,16 @@ class AutotestMixin:
             self.console.log("error", "测试次数必须大于 0")
             return
 
-        # 获取基础场景列表
+        # 获取可测试场景列表
         test_scenes_config = self.config.get("test_scenes", {})
         basic_scenes = test_scenes_config.get("basic_scenes", [])
+        all_testable_scenes = test_scenes_config.get(
+            "all_testable_scenes", basic_scenes
+        )
 
         # 创建独立线程运行 autotest（避免阻塞主线程）
         if scene_name == "all":
-            # 对所有基础场景进行测试
+            # 对所有基础场景进行测试（不包含 full_task）
             self.console.log(
                 "system",
                 f"将对所有基础场景各测试 {num_tests} 次：{', '.join(basic_scenes)}",
@@ -322,8 +371,15 @@ class AutotestMixin:
             self.autotest_thread = threading.Thread(target=_run_all_scenes, daemon=True)
             self.autotest_thread.start()
 
-        elif scene_name in basic_scenes:
-            # 对指定场景测试
+        elif scene_name in all_testable_scenes:
+            # 对指定场景测试（支持 basic_scenes 和 full_task_scenes）
+            scene_timeouts = test_scenes_config.get("scene_timeouts", {})
+            timeout = scene_timeouts.get(scene_name, self.basic_scene_timeout)
+            self.console.log(
+                "system",
+                f"场景 '{scene_name}' 超时设置：{timeout:.0f} 秒",
+            )
+
             self.is_autotesting = True  # 单场景测试也需要设置标志
 
             def _run_single():
@@ -335,5 +391,5 @@ class AutotestMixin:
         else:
             self.console.log(
                 "error",
-                f"未知场景：{scene_name}\n可用场景：{', '.join(basic_scenes + ['all'])}",
+                f"未知场景：{scene_name}\n可用场景：{', '.join(all_testable_scenes + ['all'])}",
             )

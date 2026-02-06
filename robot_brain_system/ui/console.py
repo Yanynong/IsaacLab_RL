@@ -369,7 +369,7 @@ class ConsoleUI:
         global _UI_INSTANCE
         _UI_INSTANCE = self
 
-        self.log_queue = queue.Queue()
+        self.log_queue = queue.Queue(maxsize=5000)  # FIX: 限制队列大小防止无限增长
         self.input_queue = queue.Queue()
         self.intervention_show_queue = (
             queue.Queue()
@@ -479,7 +479,18 @@ class ConsoleUI:
         except:
             text_obj = Text(f"[{timestamp}] [{category}] {message}")
 
-        self.log_queue.put(text_obj)
+        try:
+            self.log_queue.put_nowait(text_obj)
+        except queue.Full:
+            # Drop oldest message to make room
+            try:
+                self.log_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.log_queue.put_nowait(text_obj)
+            except queue.Full:
+                pass  # Still full, drop this message
 
     def show_intervention_dialog(self, reason: str):
         """

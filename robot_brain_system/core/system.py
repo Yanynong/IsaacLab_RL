@@ -541,6 +541,8 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             self.skill_executor.status = SkillStatus.IDLE
             self.skill_executor.status_info = ""
             self.skill_executor._reset_current_skill_state()
+            # FIX: Clear preaction skills to release GPU memory (SAM2/CUTIE models)
+            self.skill_executor.clear_preaction_skills()
             self.print("[RobotBrainSystem] SkillExecutor state reset")
 
         # 7. Core components - use global registry

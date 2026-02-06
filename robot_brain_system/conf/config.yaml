@@ -13,18 +13,41 @@ task:
 
 # 测试场景配置
 test_scenes:
-  # 基础测试场景超时设置（秒）
+  # 基础测试场景超时设置（秒）- 默认超时
   basic_scene_timeout: 300.0
   
+  # 场景特定超时配置（秒）
+  scene_timeouts:
+    move_box: 300.0
+    open_box: 300.0
+    grasp_spanner: 300.0
+    long_sequence: 900.0    # 15 分钟
+    full_task: 900.0        # 15 分钟
+  
+  # 基础场景（技能完成即结束，不需要 agent 自主判断）
   basic_scenes:
     - move_box
     - open_box
     - grasp_spanner
+    - long_sequence
+  
+  # 完整任务场景（需要 agent 自主判断完成）
+  full_task_scenes:
+    - full_task
+  
+  # 所有可测试场景
+  all_testable_scenes:
+    - move_box
+    - open_box
+    - grasp_spanner
+    - long_sequence
+    - full_task
     
   scene_to_skill:
     move_box: move_box_to_suitable_position
     open_box: open_box
     grasp_spanner: grasp_spanner
+    long_sequence: grasp_spanner    # long_sequence 成功条件与 grasp_spanner 相同
   
   scene_display_names:
     move_box: "移动箱子"

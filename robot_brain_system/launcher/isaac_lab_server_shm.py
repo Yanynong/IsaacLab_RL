@@ -1177,12 +1177,12 @@ def main():
             except Exception as e:
                 print(f"[IsaacLabServer] Error closing environment: {e}")
 
-        if simulation_app.is_running():
-            try:
-                simulation_app.close()
-                print("[IsaacLabServer] Isaac App closed")
-            except Exception as e:
-                print(f"[IsaacLabServer] Error closing Isaac App: {e}")
+        # Unconditionally close simulation_app (is_running() may return False after env.close())
+        try:
+            simulation_app.close()
+            print("[IsaacLabServer] Isaac App closed")
+        except Exception as e:
+            print(f"[IsaacLabServer] Error closing Isaac App: {e}")
 
         client_sock.close()
         server_sock.close()

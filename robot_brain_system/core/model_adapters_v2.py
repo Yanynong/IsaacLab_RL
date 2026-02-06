@@ -603,12 +603,12 @@ class OpenAIAdapter(BaseModelAdapter):
         self, payload: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
         """
-        创建一个payload的深拷贝，并用占位符替换其中大的多媒体数据，以便清晰地打印日志。
+        构建一个轻量级的日志版 payload，用占位符替换其中大的多媒体数据。
+        FIX: 不再 deepcopy 整个 payload（含大量 base64 字符串），而是直接构建新的轻量结构。
         """
-        # 使用深拷贝以确保不修改原始payload
-        sanitized_payload = copy.deepcopy(payload)
+        sanitized_payload = []
 
-        for message in sanitized_payload:
+        for message in payload:
             if isinstance(message.get("content"), list):
                 # 统计图像帧数量
                 new_content = []
@@ -645,7 +645,9 @@ class OpenAIAdapter(BaseModelAdapter):
                             "image": f"<image: {nframes} frames>",
                         }
                     )
-                message["content"] = new_content
+                sanitized_payload.append({"role": message.get("role"), "content": new_content})
+            else:
+                sanitized_payload.append(message)
         return sanitized_payload
 
     @retry(

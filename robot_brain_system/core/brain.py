@@ -150,12 +150,14 @@ class BrainMemory:
             return system_prompt + history_slice
 
         # 3. 如果启用剪枝，处理历史记录
-        # 使用深拷贝 (deepcopy) 来确保不会修改原始的 self.history
-        processed_history = copy.deepcopy(history_slice)
+        # FIX: 不再 deepcopy 整个 history_slice（包含大量 PIL Image）
+        # 而是直接构建纯文本的新列表，避免复制图像后又丢弃的巨大内存浪费
+        processed_history = []
 
         # 遍历除最后一个条目（即最新的用户输入）之外的所有历史记录
-        for item in processed_history[:-1]:
+        for item in history_slice[:-1]:
             if "content" not in item:
+                processed_history.append(item)
                 continue
 
             new_content_list = []
@@ -172,7 +174,11 @@ class BrainMemory:
             if text_buffer:
                 new_content_list.append({"type": "text", "text": " ".join(text_buffer)})
 
-            item["content"] = new_content_list
+            processed_history.append({"role": item["role"], "content": new_content_list})
+
+        # 保留最后一条（最新的用户输入）原样不动（包含图片）
+        if history_slice:
+            processed_history.append(history_slice[-1])
 
         # 4. 合并系统提示、处理过的历史以及（可能存在的）未经处理的最新用户输入
         return system_prompt + processed_history
