@@ -412,7 +412,7 @@ class AliceControl(BaseSkill):
         self.mode = "fixed"
         alice = self.env.scene["alice"]
         operation_position = torch.tensor(
-            [[0.3067, -3.4, 2.7, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0]],
+            [[0.25, -3.45, 2.75, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0]],
             device=self.env.device,
             dtype=torch.float32,
         )
@@ -437,13 +437,28 @@ class AliceControl(BaseSkill):
         ] = math.radians(-23.2)
         init_joint_position_target[
             :, self.joint_names_to_indices["D6Joint_RightWrist:0"]
-        ] = math.radians(-150)  # (-141.8)
+        ] = math.radians(-155)  # (-141.8)
         init_joint_position_target[
             :, self.joint_names_to_indices["D6Joint_RightWrist:1"]
         ] = math.radians(10)  # (-11.0)
         init_joint_position_target[
             :, self.joint_names_to_indices["D6Joint_RightWrist:2"]
         ] = math.radians(8)  # (-41.7)
+        init_joint_position_target[
+            :, self.joint_names_to_indices["D6Joint_RightHandThumb1:0"]
+        ] = math.radians(97.41607)  # (-141.8)
+        init_joint_position_target[
+            :, self.joint_names_to_indices["D6Joint_RightHandThumb1:1"]
+        ] = math.radians(51.20859)  # (-11.0)
+        init_joint_position_target[
+            :, self.joint_names_to_indices["D6Joint_RightHandThumb1:2"]
+        ] = math.radians(-19.51025)  # (-41.7)
+        init_joint_position_target[
+            :, self.joint_names_to_indices["RevoluteJoint_RightHandThumb2"]
+        ] = math.radians(21.15249)  # (-41.7)
+        init_joint_position_target[
+            :, self.joint_names_to_indices["RevoluteJoint_RightHandThumb3"]
+        ] = math.radians(31.7)  # (-41.7)
         alice.write_root_state_to_sim(operation_position)
         alice.set_joint_position_target(init_joint_position_target)
         # write the joint state to sim to directly change the joint position at one step

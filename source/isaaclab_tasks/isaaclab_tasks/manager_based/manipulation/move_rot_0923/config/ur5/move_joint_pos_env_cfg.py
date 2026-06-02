@@ -185,6 +185,8 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
             max_linear_velocity=1000,
             max_depenetration_velocity=5,
             disable_gravity=False,
+            linear_damping=10,
+            angular_damping=10,
         )
 
         desk_properties = RigidBodyPropertiesCfg(

@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 def leave_button(
     env: ManagerBasedRLEnv,
 ) -> torch.Tensor:
-    """当press_button从True变为False时返回True（falling edge）。"""
-    # 当前帧press状态
+    """当 press_button 从 True 变为 False 时返回 True（falling edge）。"""
+    # 当前帧 press 状态
     press = env.observation_manager.compute_group("subtask_terms")["press"]
     # 读取上一步状态
     if not hasattr(env, "_last_press_for_termination"):
@@ -36,7 +36,7 @@ def leave_button(
         )
     last_press = env._last_press_for_termination
 
-    # 检测falling edge: 上一步为True，本步为False
+    # 检测 falling edge: 上一步为 True，本步为 False
     leave = last_press & (~press)
 
     # 更新缓存
@@ -115,7 +115,7 @@ def object_grasped(
     # 物体在世界坐标系下相对末端的向量
     obj_vec_w = object_pos_w - ee_pos_w  # (B, 3)
 
-    # 将obj_vec_w从世界坐标系变换到ee_frame本体坐标系下
+    # 将 obj_vec_w 从世界坐标系变换到 ee_frame 本体坐标系下
     ee_quat_conj = torch.cat([ee_quat_w[:, :1], -ee_quat_w[:, 1:]], dim=1)  # (B, 4)
 
     # 将物体向量从世界坐标系转换到末端执行器坐标系
@@ -164,14 +164,14 @@ def leave_spanner(
 
     leave_1 = abs(h_dist_desk_spanner) - height_diff > height_threshold
 
-    """当grasp_spanner从True变为False时返回True（falling edge）。"""
-    # 当前帧grasp状态
-    grasp = env.observation_manager.compute_group("subtask_terms")["grasp"]
+    # """当 grasp_spanner 从 True 变为 False 时返回 True（falling edge）。"""
+    # # 当前帧 grasp 状态
+    # grasp = env.observation_manager.compute_group("subtask_terms")["grasp"]
 
-    # 检测2: grasp
-    leave_2 = grasp
+    # # 检测 2: grasp
+    # leave_2 = grasp
 
-    leave = leave_1 & leave_2
+    leave = leave_1  # & leave_2
 
     # leave = torch.tensor([True],device=env.device)
     return leave

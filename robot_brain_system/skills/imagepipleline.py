@@ -1,3 +1,4 @@
+import os
 import torch
 import json_repair
 import numpy as np
@@ -37,6 +38,7 @@ class ImagePipeline:
         sam_model_config: str,
         cutie_model,
         vl_adapter,
+        output_dir: str | None = None,
     ):
         """
         多目标分割与跟踪管道（集成视觉语言模型）
@@ -72,6 +74,19 @@ class ImagePipeline:
         self.current_objects = []
         self.is_initialized = False
         self.instruction = ""
+        self.output_dir = output_dir
+
+    def _build_vis_path(self, prefix: str, instruction: str | None = None) -> str:
+        name = (instruction if instruction is not None else self.instruction).strip()
+        if name:
+            safe_name = name.replace("/", "_").replace(os.sep, "_")
+            filename = f"{prefix}_{safe_name}_{int(time.time() * 10)}.png"
+        else:
+            filename = f"{prefix}_{int(time.time() * 10)}.png"
+        if self.output_dir:
+            os.makedirs(self.output_dir, exist_ok=True)
+            return os.path.join(self.output_dir, filename)
+        return filename
 
     def _image_to_base64(self, image: np.ndarray) -> str:
         """将 numpy 图像转换为 base64 编码字符串"""
@@ -242,7 +257,7 @@ class ImagePipeline:
             visualize_all(
                 frame,
                 bboxes,
-                save_path=f"vis_{instruction}_{int(time.time() * 10)}.png",
+                save_path=self._build_vis_path("vis", instruction),
             )
         # Step 2: SAM 生成 mask
         if return_bbox:
@@ -298,7 +313,7 @@ class ImagePipeline:
                 rgb_frame,
                 bboxes=bboxes,
                 mask=combined_mask,
-                save_path=f"vis_init_{self.instruction}_{int(time.time() * 10)}.png",
+                save_path=self._build_vis_path("vis_init"),
             )
 
         # 更新状态
@@ -345,7 +360,7 @@ class ImagePipeline:
                 frame.cpu().numpy() if isinstance(frame, torch.Tensor) else frame,
                 None,
                 current_mask_np,
-                save_path=f"vis_mask_{self.instruction}_{int(time.time() * 10)}.png",
+                save_path=self._build_vis_path("vis_mask"),
             )
         # 分离各个目标的 mask
         return current_mask_np, [

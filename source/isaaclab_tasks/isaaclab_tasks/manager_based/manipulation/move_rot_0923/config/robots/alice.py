@@ -26,6 +26,8 @@ ALICE_CFG = ArticulationCfg(
             max_depenetration_velocity=5.0,
             max_linear_velocity=0,
             max_angular_velocity=0,
+            linear_damping=100,
+            angular_damping=100,
         ),
         articulation_props=sim_utils.ArticulationRootPropertiesCfg(
             enabled_self_collisions=False,
@@ -34,7 +36,7 @@ ALICE_CFG = ArticulationCfg(
         ),
         # collision_props=sim_utils.CollisionPropertiesCfg(collision_enabled=False),
     ),
-    # 所有joint的Damping=90，Stiffness=45
+    # 所有 joint 的 Damping=90，Stiffness=45
     # /World/Noitom_Hips/Noitom_Spine/Noitom_Spine1/Noitom_Spine2/Noitom_RightShoulder/Noitom_RightArm/SM_RightArm/SM_RightArm/D6Joint：
     # （0，66.7，50.7）
     # /World/Noitom_Hips/Noitom_Spine/Noitom_Spine1/Noitom_Spine2/Noitom_RightShoulder/Noitom_RightArm/SM_RightArm/Noitom_RightForeArm/SM_RightForeArm/SM_RightForeArm/D6Joint：

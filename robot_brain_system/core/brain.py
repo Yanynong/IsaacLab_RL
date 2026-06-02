@@ -2,7 +2,6 @@
 Brain component that uses Qwen VL for task planning and monitoring.
 """
 
-import copy
 import time
 import json
 import numpy as np
@@ -174,7 +173,9 @@ class BrainMemory:
             if text_buffer:
                 new_content_list.append({"type": "text", "text": " ".join(text_buffer)})
 
-            processed_history.append({"role": item["role"], "content": new_content_list})
+            processed_history.append(
+                {"role": item["role"], "content": new_content_list}
+            )
 
         # 保留最后一条（最新的用户输入）原样不动（包含图片）
         if history_slice:
@@ -426,18 +427,6 @@ class QwenVLBrain:
         self.state.current_plan.mark_status(index, status)
         self.print(f"[QwenVLBrain] Marked skill {index} as {status.name}")
 
-    def advance_skill_index(self):
-        """
-        前进到下一个技能索引。
-        通常在技能成功完成后由 System 调用。
-        """
-        if self.state.current_plan:
-            next_info = self.state.current_plan.get_next_pending_skill_with_index()
-            if next_info:
-                self.state.current_skill_index = next_info[0]
-            else:
-                self.state.current_skill_index = len(self.state.current_plan.steps)
-
     # ========================================
 
     def parse_task(
@@ -499,12 +488,36 @@ class QwenVLBrain:
         # self.monitor_memory.add_user_input(
         #     contents=[f"skill execution result: {skill_info['result']}"]
         # )
+
         camera_side_image = Image.fromarray(
             obs.data["policy"]["inspector_side"][0].cpu().numpy()
         )
         camera_front_image = Image.fromarray(
             obs.data["policy"]["inspector_top"][0].cpu().numpy()
         )
+        camera_left_image = Image.fromarray(
+            obs.data["policy"]["camera_left"][0].cpu().numpy()
+        )
+
+        # visualization
+        fig, axs = plt.subplots(1, 3, figsize=(15, 5))
+        axs[0].imshow(camera_side_image)
+        axs[0].set_title("left side view")
+        axs[0].axis("off")
+        axs[2].imshow(camera_front_image)
+        axs[2].set_title("right front view")
+        axs[2].axis("off")
+        axs[1].imshow(camera_left_image)
+        axs[1].set_title("left side zoom in view")
+        axs[1].axis("off")
+        plt.tight_layout()
+        out_path = os.path.join(
+            self.log_path,
+            f"{time.time()}_skill_execution_summary_{skill_info['name']}.png",
+        )
+        plt.savefig(out_path)
+        plt.close(fig)
+
         content = []
         if only_image:
             memory_content = self.monitor_memory.extract_images(n_max=8)
@@ -533,6 +546,8 @@ class QwenVLBrain:
         content.append("## Current Scene Images:\n")
         content.append("### left side view:\n")
         content.append(camera_side_image)
+        content.append("### left side zoom in view:\n")
+        content.append(camera_left_image)
         content.append("### right side view:\n")
         content.append(camera_front_image)
         content.append(
@@ -554,22 +569,6 @@ class QwenVLBrain:
                 "[Reflections] Any other relevant observations."
             )
         )
-        fig, axs = plt.subplots(1, 2, figsize=(10, 5))
-        axs[0].imshow(camera_side_image)
-        axs[0].set_title("side view")
-        axs[0].axis("off")
-
-        axs[1].imshow(camera_front_image)
-        axs[1].set_title("front view")
-        axs[1].axis("off")
-
-        plt.tight_layout()
-        out_path = os.path.join(
-            self.log_path,
-            f"{time.time()}_skill_execution_summary_{skill_info['name']}.png",
-        )
-        plt.savefig(out_path)
-        plt.close(fig)
 
         sum_memory = BrainMemory()
         sum_memory.add_system_prompt("You are a professional dialogue summarizer.")
@@ -636,12 +635,18 @@ class QwenVLBrain:
                 camera_front_image = Image.fromarray(
                     observation.data["policy"]["inspector_top"][0].cpu().numpy()
                 )
-                fig, axs = plt.subplots(1, 2, figsize=(10, 5))
+                camera_left_image = Image.fromarray(
+                    observation.data["policy"]["camera_left"][0].cpu().numpy()
+                )
+                fig, axs = plt.subplots(1, 3, figsize=(15, 5))
                 axs[0].imshow(camera_side_image)
                 axs[0].set_title("left side view")
                 axs[0].axis("off")
-                axs[1].imshow(camera_front_image)
-                axs[1].set_title("right front view")
+                axs[2].imshow(camera_front_image)
+                axs[2].set_title("right front view")
+                axs[2].axis("off")
+                axs[1].imshow(camera_left_image)
+                axs[1].set_title("left side zoom in view")
                 axs[1].axis("off")
                 buf = io.BytesIO()
                 fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0)
@@ -665,6 +670,18 @@ class QwenVLBrain:
                 # Use a fresh local memory for this replan session
                 replan_session_memory = BrainMemory()
                 replan_session_memory.add_system_prompt(system_prompt)
+                error_context = getattr(self, "_last_replan_error", None)
+                if error_context:
+                    error_hint = (
+                        f"\n## Previous Replan Attempt Failed\n"
+                        f"Reason: {error_context}\n"
+                        f"You MUST avoid repeating this mistake. "
+                        f"Only use skills from the Available Skills list above.\n\n"
+                    )
+                    text_prompt = text_prompt + error_hint
+                    self.print(
+                        f"[QwenVLBrain] Injecting previous replan error context into prompt: {error_context}"
+                    )
                 replan_session_memory.add_user_input(
                     contents=[text_prompt, current_image]
                 )
@@ -684,118 +701,6 @@ class QwenVLBrain:
                         thinking=True,
                     )  # type: ignore
                 # Parse the response to extract skill plan
-
-                # ----------------- Old implementation (to be removed) -----------------
-                # operations = self._parse_json_response(response_text)
-                # # 移除：self.state.status = SystemStatus.EXECUTING
-                # if not operations:
-                #     self.print(
-                #         "[QwenVLBrain] No operations suggested by LLM. Plan remains unchanged."
-                #     )
-                # else:
-                #     # Step 0: Handle modify_task operation first (changes task description)
-                #     modify_task_ops = [
-                #         op for op in operations if op.get("operation") == "modify_task"
-                #     ]
-                #     if modify_task_ops:
-                #         modify_op = modify_task_ops[0]  # Only use the first one
-                #         new_description = modify_op.get("new_description", "")
-                #         modify_reason = modify_op.get("reason", "Human feedback")
-                #         if new_description and self.state.current_task:
-                #             old_description = self.state.current_task.description
-                #             self.state.current_task.description = new_description
-                #             self.print(
-                #                 f"[QwenVLBrain] Task modified: '{old_description}' -> '{new_description}' (Reason: {modify_reason})"
-                #             )
-                #             # Update task memory to reflect the goal change
-                #             self.update_task_memory(
-                #                 {
-                #                     "old_description": old_description,
-                #                     "new_description": new_description,
-                #                     "reason": modify_reason,
-                #                 },
-                #                 reasoning_content,
-                #                 update_type="task_modified",
-                #             )
-                #         # Remove modify_task from operations list for subsequent processing
-                #         operations = [
-                #             op
-                #             for op in operations
-                #             if op.get("operation") != "modify_task"
-                #         ]
-
-                #     original_steps = list(current_plan.steps)
-                #     new_steps = []
-
-                #     inserts_after = {
-                #         op["index"]: op
-                #         for op in operations
-                #         if op["operation"] == "insert"
-                #     }
-                #     deletes_at = {
-                #         op["index"] for op in operations if op["operation"] == "delete"
-                #     }
-                #     updates_at = {
-                #         op["index"]: op
-                #         for op in operations
-                #         if op["operation"] in ["update_status", "retry", "modify"]
-                #     }
-
-                #     for i, original_step in enumerate(original_steps):
-                #         # Step 1: Decide whether to include the original step at this index
-                #         if i not in deletes_at:
-                #             step_to_add = original_step
-                #             # Apply any non-structural changes (update, modify, retry)
-                #             if i in updates_at:
-                #                 op = updates_at[i]
-                #                 op_type = op.get("operation")
-
-                #                 if op_type == "retry":
-                #                     step_to_add.status = SkillStatus.PENDING
-                #                 elif op_type == "update_status":
-                #                     try:
-                #                         new_status_str = op.get(
-                #                             "new_status", ""
-                #                         ).upper()
-                #                         step_to_add.status = SkillStatus[new_status_str]
-                #                     except KeyError:
-                #                         self.print(
-                #                             f"[QwenVLBrain] Warning: Invalid status '{op.get('new_status')}' for index {i}. Skipping update."
-                #                         )
-                #                 elif op_type == "modify":
-                #                     new_name = op.get("new_method")
-                #                     new_params = op.get("new_params")
-                #                     if new_name:
-                #                         step_to_add.name = new_name
-                #                     if new_params is not None:
-                #                         step_to_add.params = new_params
-                #                     step_to_add.status = (
-                #                         SkillStatus.PENDING
-                #                     )  # Reset on modify
-
-                #             new_steps.append(step_to_add)
-
-                #         # Step 2: Check if a new skill should be inserted AFTER this original step
-                #         if i in inserts_after:
-                #             op = inserts_after.pop(i)
-                #             new_skill = SkillStep(
-                #                 name=op["method"], params=op.get("params", {})
-                #             )
-                #             new_steps.append(new_skill)
-                #     new_steps.extend(
-                #         [
-                #             SkillStep(name=op["method"], params=op.get("params", {}))
-                #             for idx, op in sorted(inserts_after.items())
-                #         ]
-                #     )  # 防止遗漏在最后插入的技能
-                #     current_plan.steps = new_steps
-                #     self.print(
-                #         "[QwenVLBrain] Successfully applied all operations and reconstructed the plan."
-                #     )
-                #     self.print("[QwenVLBrain] current_plan after replan:")
-                #     self.print(current_plan.pretty_print())
-                # --------------------------------------------------------------------
-
                 operations = self._parse_json_response(response_text)
 
                 if not operations:
@@ -864,12 +769,22 @@ class QwenVLBrain:
                                     f"[QwenVLBrain] Warning: LLM suggested step {first_new_step_idx}, but plan len is {len(current_steps)}. Appending."
                                 )
 
-                            # 2. Build the new skill steps
+                            # 2. Build the new skill steps, validating against registry
                             new_skill_steps = []
+                            invalid_skills = []
                             for op in operations:
                                 method_name = op.get("method")
                                 params = op.get("params", {})
                                 if not method_name:
+                                    continue
+
+                                # Validate skill against registry before adding
+                                if self.skill_registry.get_skill(method_name) is None:
+                                    self.print(
+                                        f"[QwenVLBrain] Warning: Skill '{method_name}' not found in registry, skipping. "
+                                        f"Available skills: {self.skill_registry.list_skills()}"
+                                    )
+                                    invalid_skills.append(method_name)
                                     continue
 
                                 # Create new skill step
@@ -877,6 +792,21 @@ class QwenVLBrain:
                                 # Newly proposed steps are typically PENDING
                                 new_step.status = SkillStatus.PENDING
                                 new_skill_steps.append(new_step)
+
+                            # If ALL new skills were invalid, raise to trigger retry
+                            if invalid_skills and not new_skill_steps:
+                                error_msg = (
+                                    f"All proposed skills are invalid: {invalid_skills}. "
+                                    f"Available skills: {self.skill_registry.list_skills()}"
+                                )
+                                self._last_replan_error = error_msg
+                                raise ValueError(error_msg)
+
+                            elif invalid_skills:
+                                self.print(
+                                    f"[QwenVLBrain] Warning: Filtered out {len(invalid_skills)} invalid skill(s): {invalid_skills}. "
+                                    f"Proceeding with {len(new_skill_steps)} valid skill(s)."
+                                )
 
                             # 3. Merge: Kept Steps + New Steps
                             current_plan.steps = kept_steps + new_skill_steps
@@ -887,16 +817,13 @@ class QwenVLBrain:
                             self.print("[QwenVLBrain] current_plan after replan:")
                             self.print(current_plan.pretty_print())
 
+                        except (ValueError, RuntimeError):
+                            raise  # Re-raise to trigger @retry
                         except Exception as e:
                             self.print(
                                 f"[QwenVLBrain] Error applying plan updates: {e}"
                             )
-
-                # The plan is now modified in-place
-                assert id(self.state.current_plan) == id(current_plan), (
-                    "this should not be happened as we use reference"
-                )
-                next_skill_info = current_plan.get_next_pending_skill_with_index()
+                            raise ValueError(f"Error applying plan updates: {e}")
 
                 # The plan is now modified in-place
                 assert id(self.state.current_plan) == id(current_plan), (
@@ -915,17 +842,26 @@ class QwenVLBrain:
                 )
 
                 self.initial_monitor()  # Re-initialize monitoring for the current/new skill
-
+                self._last_replan_error = None
                 self.print("[QwenVLBrain] Successfully replanned task. New plan state:")
                 self.print(current_plan.pretty_print())
 
                 # Update task memory with replan info
-                changes_summary = f"Applied {len(operations)} operations: " + ", ".join(
-                    [
-                        f"{op.get('operation')} (idx {op.get('index')})"
-                        for op in operations
-                    ]
-                )
+                if not operations:
+                    changes_summary = "Applied 0 changes: plan unchanged."
+                else:
+                    formatted_ops = []
+                    for op in operations:
+                        if isinstance(op, dict) and ("method" in op or "step" in op):
+                            formatted_ops.append(
+                                f"{op.get('method', 'unknown')} (step {op.get('step', 'N/A')})"
+                            )
+                        else:
+                            formatted_ops.append("unknown change")
+                    changes_summary = (
+                        f"Applied {len(operations)} changes: "
+                        + ", ".join(formatted_ops)
+                    )
                 self.update_task_memory(
                     {"changes": changes_summary},
                     reasoning_content,
@@ -984,15 +920,22 @@ class QwenVLBrain:
             raise  # 让 System 处理错误状态
 
     def initial_monitor(self):
-        assert self.state.current_task is not None
+        if self.state.current_task is None:
+            raise ValueError("Cannot initialize monitor: current_task is None")
 
         current_plan = self.state.current_plan
-        assert current_plan is not None
+        if current_plan is None:
+            raise ValueError("Cannot initialize monitor: current_plan is None")
 
         skill_info = self.get_next_skill()
-        assert skill_info is not None, (
-            f"Skill info not found for index {self.state.current_skill_index}"
-        )
+        if skill_info is None:
+            error_msg = (
+                f"Skill info not found for index {self.state.current_skill_index}. "
+                f"The next pending skill may not be registered. "
+                f"Available skills: {self.skill_registry.list_skills() if self.skill_registry else 'N/A'}"
+            )
+            self._last_replan_error = error_msg
+            raise ValueError(error_msg)
 
         self.monitor_memory.clear()
 
@@ -1190,18 +1133,25 @@ class QwenVLBrain:
             else "(Task just started, no prior memory)"
         )
 
+        def _truncate_text(text: str | None, limit: int) -> str:
+            if not text:
+                return "N/A"
+            if len(text) <= limit:
+                return text
+            return text[:limit] + "..."
+
         if update_type == "skill_execution":
             event_description = (
                 f"**Latest Skill Executed:**\n"
                 f"- Name: {info.get('name', 'unknown')}\n"
                 f"- Result: {info.get('result', 'unknown')}\n"
-                f"- Analysis: {analysis[:500] if analysis else 'N/A'}...\n"
+                f"- Analysis: {_truncate_text(analysis, 500)}\n"
             )
             context_instruction = "Summarize what has been accomplished so far."
         elif update_type == "replan":
             event_description = (
                 f"**Replanning Event:**\n"
-                f"- Reasoning: {analysis[:800]}...\n"
+                f"- Reasoning: {_truncate_text(analysis, 800)}\n"
                 f"- Changes: {info.get('changes', 'N/A')}\n"
             )
             context_instruction = (
@@ -1289,9 +1239,6 @@ class QwenVLBrain:
                 "## Task Progress Summary (Long-term Memory):\n"
                 f"{self.state.task_memory}\n"
             )
-
-        # 可选：添加最近几步的原始记录作为微观细节
-        # 这里保持简单，只返回 task_memory
 
         return "\n".join(context_parts) if context_parts else ""
 
@@ -1407,12 +1354,16 @@ class QwenVLBrain:
             skill_sequence = ["assemble_object"]
             skill_params = [{}]
 
+        # Convert (skill_sequence, skill_params) to skill_list format
+        skill_list = [
+            {"step": i + 1, "method": name, "params": params}
+            for i, (name, params) in enumerate(zip(skill_sequence, skill_params))
+        ]
+
         return SkillPlan(
             task_id=task.id,
-            skill_sequence=skill_sequence,
-            skill_params=skill_params,
+            skill_list=skill_list,
             skill_monitoring_interval=self.skill_monitoring_interval,
-            expected_duration=len(skill_sequence) * 10.0,  # Rough estimate
         )
 
     @staticmethod
@@ -1615,11 +1566,11 @@ class QwenVLBrain:
         """Mock monitoring decision when model adapter is not available."""
         # Simple heuristic monitoring
         if not observation:
-            return {"action": "continue", "reason": "No observation data"}
+            return {"result": "progress", "reason": "No observation data"}
 
         # For demonstration, just continue execution
         return {
-            "action": "continue",
+            "result": "progress",
             "reason": "Skill execution proceeding normally",
             "confidence": 0.8,
         }
@@ -1690,7 +1641,10 @@ class QwenVLBrain:
 
         except json.JSONDecodeError as e:
             self.print(f"[QwenVLBrain] Failed to parse monitoring JSON: {e}")
-            return self._parse_monitoring_text(response_text)
+            return {
+                "result": "progress",
+                "reason": f"JSON parse failed: {e}",
+            }
         except Exception as e:
             self.print(f"[QwenVLBrain] Error parsing monitoring response: {e}")
             return {
@@ -1762,88 +1716,6 @@ class QwenVLBrain:
         )
         return prompt
 
-    def _format_system_prompt_for_replanning_operation(self) -> str:
-        """
-        Format the SYSTEM prompt for replanning.
-
-        System Prompt 包含所有静态内容：
-        - 角色定义 (Expert Plan Corrector)
-        - 可用技能列表
-        - 决策流程指导
-        - 可用操作定义 (update_status, insert, delete, retry)
-        - 详细示例
-        - 输出格式要求
-        """
-        prompt = (
-            "You are an expert robot task plan corrector. Your goal is to analyze execution results and correct the plan *only if* there is a failure or issue.\n\n"
-            "## Available Skills\n"
-            f"{self.skill_registry.get_skill_descriptions()}\n\n"
-            "**Handling Missing Skills:**\n"
-            "If the task requires an action (e.g., 'give to human', 'pour water') but no specific skill exists for it:\n"
-            "- Use generic skills like `move_to_target_pose` or `move_to_target_object` to approximate the action.\n"
-            "- OR use `human_intervention` to ask for help.\n"
-            "- **NEVER** simply stop and claim success if the action is not performed.\n"
-            "## Decision Process\n"
-            "Follow this process for every replan request:\n"
-            "1. **Analyze the Past (Outcome Analysis):**\n"
-            "   - Use the `Execution Summary` to determine the TRUE outcome of the last skill. Visual evidence is the absolute truth.\n"
-            "   - If the reported status contradicts the visual evidence, correct it using `update_status`.\n"
-            "2. **Validate the Future (Plan Validation):**\n"
-            "   - Review remaining `PENDING` skills.\n"
-            "   - Ask: 'Given the current scene and outcome of the last skill, can this plan achieve the Original Task?'\n"
-            "3. **Choose Operations:**\n"
-            "   - If corrections are needed, provide a JSON array of operations.\n"
-            "   - If the plan is correct, provide an empty array `[]`.\n\n"
-            "## Available Operations (index starts from 0)\n"
-            "1. **update_status**: Correct the status of a skill if visual evidence contradicts the reported result. THIS IS YOUR MOST IMPORTANT CORRECTION TOOL.\n"
-            '   - Format: `{"operation": "update_status", "index": N, "new_status": "COMPLETED"|"FAILED"}`\n'
-            "2. **insert**: Add a new skill AFTER the specified index. Especially if the last skill index is i, if you want to add a skill at the end, use index i (not i+1).\n"
-            '   - Format: `{"operation": "insert", "index": N, "method": "skill_name", "params": {}}`\n'
-            "3. **delete**: Remove a skill at the specified index.\n"
-            '   - Format: `{"operation": "delete", "index": N}`\n'
-            "4. **retry**: Re-run a skill that has a `FAILED` status.\n"
-            '   - Format: `{"operation": "retry", "index": N}`\n'
-            "5. **modify_task**: Modify the original task description based on human feedback or new understanding. Use this ONLY when the user explicitly requests a change to the task goal itself.\n"
-            '   - Format: `{"operation": "modify_task", "new_description": "updated task description", "reason": "why the task needs to change"}`\n\n'
-            "## Critical Rules\n"
-            "- All `index` values MUST refer to the ORIGINAL plan indices.\n"
-            "- DO NOT use placeholder/hypothetical/example values in params. The params you provide are FINAL.\n"
-            "- DO NOT calculate new indices from your own operations; the system handles index shifts.\n\n"
-            "## Detailed Example\n"
-            "**Scenario:** Current plan is:\n"
-            "```\n"
-            "Step 0: [COMPLETED] open_drawer({})\n"
-            "Step 1: [FAILED] grasp_object({})\n"
-            "Step 2: [PENDING] close_drawer({})\n"
-            "```\n"
-            "**Analysis:** `grasp_object` at index 1 failed. Need to insert `set_gripper` before it and retry.\n"
-            "**Solution:** Insert after index 0, then retry index 1 (using original indices).\n"
-            "```json\n"
-            '[{"operation": "insert", "index": 0, "method": "set_gripper", "params": {"state": 1.0}}, {"operation": "retry", "index": 1}]\n'
-            "```\n\n"
-            "**Example (Plan is correct):**\n"
-            "If the last skill succeeded and remaining plan is valid, output:\n"
-            "```json\n[]\n```\n\n"
-            "## Detailed Example\n"
-            "**Scenario:** Current plan is:\n"
-            "```\n"
-            'Step 0: [COMPLETED] navigate_to({"location": "kitchen_counter"})\n'
-            "```\n"
-            "**Analysis:** The original task is 'Wipe the kitchen counter and confirm it is clean.' The current plan only moves the robot to the counter but omits all subsequent actions: detecting dirt, wiping the surface, and verifying cleanliness. Visual evidence shows the counter is visibly soiled and no cleaning tool has been deployed. The plan is incomplete and cannot achieve the task with only one step.\n"
-            "**Solution:** Insert the three missing skills—`detect_surface_condition`, `wipe_surface`, and `verify_cleanliness`—in logical order after the original step (index 0), using original indices.\n"
-            "```json\n"
-            '[{"operation": "insert", "index": 0, "method": "detect_surface_condition", "params": {"surface": "kitchen_counter"}}, {"operation": "insert", "index": 0, "method": "wipe_surface", "params": {"surface": "kitchen_counter", "tool": "microfiber_cloth"}}, {"operation": "insert", "index": 0, "method": "verify_cleanliness", "params": {"surface": "kitchen_counter"}}]\n'
-            "```\n\n"
-            "## Output Format\n"
-        )
-
-        if self.insert_think_prompt:
-            prompt += "First, think step-by-step in `<think>` tags. Then provide a JSON array of operations.\n"
-        else:
-            prompt += "Provide a JSON array of operations. If the plan is correct, output `[]`.\n"
-
-        return prompt
-
     def _format_system_prompt_for_replanning(self) -> str:
         """
         Format the SYSTEM prompt for replanning.
@@ -1896,16 +1768,18 @@ class QwenVLBrain:
             "Step 1: [FAILED] grasp_object({})\n"
             "Step 2: [PENDING] close_drawer({})\n"
             "```\n"
-            "**Analysis:** `grasp_object` at Step 1 failed because the gripper was closed. \n"
-            "Correction must start at Step 1. We need to insert `set_gripper`, retry `grasp_object`, and **must also include** the original pending `close_drawer` at the end.\n"
+            "**Analysis:** `grasp_object` at Step 1 failed because the robot was not positioned correctly. \n"
+            "Correction must start at Step 1. We need to move the robot closer, retry `grasp_object`, and **must also include** the original pending `close_drawer` at the end.\n"
             "**Solution:** Output the new sequence starting from Step 1.\n"
             "```json\n"
             "[\n"
-            '  {"step": 1, "method": "set_gripper", "params": {"state": 1.0}},\n'
+            '  {"step": 1, "method": "move_to_target_object", "params": {"target_object": "object"}},\n'
             '  {"step": 2, "method": "grasp_object", "params": {}},\n'
             '  {"step": 3, "method": "close_drawer", "params": {}}\n'
             "]\n"
             "```\n\n"
+            "**IMPORTANT:** You MUST ONLY use skill names from the `Available Skills` list above. "
+            "Do NOT invent new skill names. If a skill you need does not exist, find the closest alternative from the list.\n\n"
             "## Detailed Example (Task Modification)\n"
             "**Scenario:** Current plan is:\n"
             "```\n"
@@ -2064,30 +1938,3 @@ class QwenVLBrain:
         except Exception as e:
             self.print(f"[QwenVLBrain] Error parsing initial plan response: {e}")
             return SkillPlan(task_id=task.id, skill_list=[])
-
-    # def _parse_monitoring_text(self, response_text: str) -> Dict[str, Any]:
-    #     """Parse monitoring decision from text response."""
-    #     response_lower = response_text.lower()
-
-    #     # Simple keyword-based parsing
-    #     if any(
-    #         word in response_lower for word in ["stop", "interrupt", "halt", "abort"]
-    #     ):
-    #         return {
-    #             "action": "interrupt",
-    #             "reason": "Model suggested interruption",
-    #         }
-    #     elif any(word in response_lower for word in ["retry", "again", "restart"]):
-    #         return {"action": "retry", "reason": "Model suggested retry"}
-    #     elif any(word in response_lower for word in ["complete", "done", "finished"]):
-    #         return {
-    #             "action": "complete",
-    #             "reason": "Model indicated completion",
-    #         }
-    #     elif any(word in response_lower for word in ["error", "fail", "problem"]):
-    #         return {"action": "error", "reason": "Model detected error"}
-    #     else:
-    #         return {
-    #             "action": "continue",
-    #             "reason": "Model suggested continuation",
-    #         }

@@ -597,14 +597,30 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             )
             self.state.skill_history[-1]["execution_summary"] = execution_summary
         else:
-            # 对于不走 monitor 的技能，仍然记录一句摘要，避免空白
-            if (
-                self.state.skill_history[-1].get("name") == "human_intervention"
-                and state_info
-            ):
-                self.state.skill_history[-1]["execution_summary"] = state_info
+            # 轻量级更新 task memory，避免 replan 时缺少执行上下文
+            if self.state.skill_history[-1].get("name") == "human_intervention":
+                summary_note = (
+                    f"No visual summary; trust human feedback. "
+                    f"Feedback: {state_info or 'N/A'}."
+                )
             else:
-                self.state.skill_history[-1]["execution_summary"] = "N/A"
+                summary_note = (
+                    f"No visual summary; trust self-report. "
+                    f"Result: {result_status}. Reason: {state_info or 'N/A'}."
+                )
+
+            # 对于不走 monitor 的技能，仍然记录一句摘要，避免空白
+            self.state.skill_history[-1]["execution_summary"] = summary_note
+            try:
+                self.brain.update_task_memory(
+                    self.state.skill_history[-1],
+                    summary_note,
+                    update_type="skill_execution",
+                )
+            except Exception as e:
+                self.print(
+                    f"[RobotBrainSystem] Failed to update task memory (lightweight): {e}"
+                )
 
         if self.state.skill_history[-1]["name"] == "grasp_spanner":
             # 如果成功抓起来 spanner，则移动 Alice 到操作位置
@@ -1049,7 +1065,7 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         elif result == "not enough":
             # not enough observation to determine
             pass
-        elif result == "grogress":
+        elif result == "progress":
             # Observation history is managed by EnvProxy buffer
             # No need to clear state.obs_history (deprecated)
             pass

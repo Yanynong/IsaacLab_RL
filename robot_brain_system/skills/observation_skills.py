@@ -1,7 +1,9 @@
 # from thirdparty.ImagePipeline.imagepipeline import imagepipeline
 from typing import Any
+import os
 import torch
 import numpy as np
+import cv2
 import time
 import open3d as o3d
 from PIL import Image
@@ -50,6 +52,8 @@ class ObjectTracking(BaseSkill):
             raise ValueError("target_object must be specified.")
         self.pipeline_instance: dict[str, ImagePipeline] = {}
         self.banned_cameras = self.cfg.get("banned_cameras", [])
+        self.output_dir = os.path.join(self.log_dir, "objecttracking")
+        os.makedirs(self.output_dir, exist_ok=True)
         global_console.log(
             "skill", f"[ObjectTracking] Banned cameras: {self.banned_cameras}"
         )
@@ -63,7 +67,9 @@ class ObjectTracking(BaseSkill):
         frame = (
             obs_dict["policy"]["camera_left"][0].cpu().numpy()
         )  # Ensure the observation is processed
-        Image.fromarray(frame).save("obs_tracking_initialization.png")
+        Image.fromarray(frame).save(
+            os.path.join(self.output_dir, "obs_tracking_initialization.png")
+        )
         cameras_data = {
             camera_name: data[0].cpu().numpy()
             for camera_name, data in obs_dict["policy"].items()
@@ -87,10 +93,16 @@ class ObjectTracking(BaseSkill):
                 sam_model_config,
                 cutie_default_model,
                 self.vlm,
+                output_dir=self.output_dir,
             )
             try:
                 frame_image = Image.fromarray(cameras_data[key])
-                frame_image.save(f"frame_image_{key}_{int(time.time() * 1000)}.png")
+                frame_image.save(
+                    os.path.join(
+                        self.output_dir,
+                        f"frame_image_{key}_{int(time.time() * 1000)}.png",
+                    )
+                )
                 self.pipeline_instance[key].initialize_with_instruction(
                     cameras_data[key], self.target_object, visualize=True
                 )
@@ -145,6 +157,52 @@ class ObjectTracking(BaseSkill):
                     f"[ObjectTracking] No mask found for {self.target_object} in {instance_key}, skipping.",
                 )
                 continue
+
+            # === Mask 优化：腐蚀 + 面积检查 ===
+            # 将 label map 转为二值 mask
+            binary_mask = (all_mask > 0).astype(np.uint8)
+            original_area = binary_mask.sum()
+
+            # 腐蚀掉边缘像素，消除 mask 边缘不准确导致的背景点混入
+            erode_kernel_size = self.cfg.get("mask_erode_kernel", 5)
+            if erode_kernel_size > 0 and original_area > 100:  # mask 太小就不腐蚀
+                kernel = cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (erode_kernel_size, erode_kernel_size)
+                )
+                eroded_mask = cv2.erode(binary_mask, kernel, iterations=1)
+                eroded_area = eroded_mask.sum()
+                # 如果腐蚀后面积保留超过 30%，则使用腐蚀后的 mask；否则保留原始
+                min_area_ratio = self.cfg.get("mask_erode_min_ratio", 0.3)
+                if eroded_area > original_area * min_area_ratio:
+                    # 用腐蚀后的二值 mask 更新 all_mask（保持 label ID）
+                    all_mask = all_mask * eroded_mask
+                    if self.cfg.get("visualize", False):
+                        global_console.log(
+                            "skill",
+                            f"[ObjectTracking] Mask eroded: {original_area} -> {eroded_area} pixels "
+                            f"({eroded_area / original_area * 100:.1f}% retained, kernel={erode_kernel_size})",
+                        )
+                else:
+                    if self.cfg.get("visualize", False):
+                        global_console.log(
+                            "skill",
+                            f"[ObjectTracking] Mask erosion skipped: would reduce to {eroded_area / original_area * 100:.1f}% < {min_area_ratio * 100:.0f}%",
+                        )
+
+            # 面积异常检查
+            image_area = all_mask.shape[0] * all_mask.shape[1]
+            mask_ratio = original_area / image_area
+            max_mask_ratio = self.cfg.get(
+                "max_mask_ratio", 0.5
+            )  # mask 不应超过图像 50%
+            if mask_ratio > max_mask_ratio:
+                global_console.log(
+                    "skill",
+                    f"[ObjectTracking] WARNING: mask ratio {mask_ratio:.2%} > {max_mask_ratio:.0%} in {instance_key}, "
+                    f"mask may be incorrect, skipping this camera.",
+                )
+                continue
+
             pointcloud: torch.tensor = obs_dict["policy"][f"pointcloud_{instance_key}"][
                 0
             ]
@@ -152,18 +210,32 @@ class ObjectTracking(BaseSkill):
                 all_mask.transpose().flatten()
             )  # 转置后再展平，匹配列优先顺序
             masked_pointcloud = pointcloud[mask_flattened]
+
+            # === 点云预过滤：去除无效点（NaN, Inf, 零值）===
+            valid_mask = torch.isfinite(masked_pointcloud).all(dim=-1)
+            valid_mask &= masked_pointcloud.abs().sum(dim=-1) > 1e-6  # 去除全零点
+            masked_pointcloud = masked_pointcloud[valid_mask]
             points_list.append(masked_pointcloud)
             if self.cfg.get("debug_save", False):
                 np.savetxt(
-                    f"masked_pointcloud_{instance_key}_{int(time.time() * 10)}.txt",
+                    os.path.join(
+                        self.output_dir,
+                        f"masked_pointcloud_{instance_key}_{int(time.time() * 10)}.txt",
+                    ),
                     masked_pointcloud.cpu().numpy(),
                 )
                 np.savetxt(
-                    f"masked_pointcloud_unmasked_{instance_key}_{int(time.time() * 10)}.txt",
+                    os.path.join(
+                        self.output_dir,
+                        f"masked_pointcloud_unmasked_{instance_key}_{int(time.time() * 10)}.txt",
+                    ),
                     pointcloud.cpu().numpy(),
                 )
                 np.savetxt(
-                    f"masked_pointcloud_mask_{instance_key}_{int(time.time() * 10)}.txt",
+                    os.path.join(
+                        self.output_dir,
+                        f"masked_pointcloud_mask_{instance_key}_{int(time.time() * 10)}.txt",
+                    ),
                     all_mask,
                 )
             if self.cfg.get("visualize", False):
@@ -171,7 +243,15 @@ class ObjectTracking(BaseSkill):
                     obs_dict["policy"][instance_key][0].cpu().numpy(),
                     None,
                     all_mask,
-                    save_path=f"masked_pointcloud_vis_{instance_key}_{int(time.time() * 1000)}.png",
+                    save_path=os.path.join(
+                        self.output_dir,
+                        f"masked_pointcloud_vis_{instance_key}_{int(time.time() * 1000)}.png",
+                    ),
+                )
+                global_console.log(
+                    "skill",
+                    f"[ObjectTracking] {instance_key}: mask_pixels={int((all_mask > 0).sum())}, "
+                    f"valid_points={len(masked_pointcloud)}",
                 )
 
         # 合并点云并转换为 numpy 数组
@@ -182,36 +262,96 @@ class ObjectTracking(BaseSkill):
             )
             # TODO 删除当前观测技能，并进行反馈！一种可能是随着技能的执行，所有视角中已经都看不到 target object 了导致所有视角的 mask 更新结果都为空
             return obs_dict
-        points_np = torch.cat(points_list, dim=0).cpu().numpy()
+        points_tensor = torch.cat(points_list, dim=0)  # 保持在 GPU
+
+        # === GPU 预过滤：百分位距离剔除飞点 ===
+        if points_tensor.shape[0] > 20:
+            center = points_tensor.median(dim=0).values
+            dists = torch.linalg.norm(points_tensor - center, dim=1)
+            dist_thresh = torch.quantile(dists, 0.95)
+            points_tensor = points_tensor[dists <= dist_thresh]
+
+        points_np = points_tensor.cpu().numpy()
 
         # 创建 Open3D 点云对象
         pcd = o3d.geometry.PointCloud()
         pcd.points = o3d.utility.Vector3dVector(points_np)
 
-        # 异常值去除和下采样
-        pcd_filtered1, _ = pcd.remove_statistical_outlier(
-            nb_neighbors=40, std_ratio=1.0
-        )
-        pcd_filtered2, _ = pcd_filtered1.remove_radius_outlier(
-            nb_points=16, radius=0.03
-        )
-        pcd_downsampled = pcd_filtered2.voxel_down_sample(voxel_size=0.01)
+        # === 点云过滤（先下采样减少点数，再做昂贵的过滤）===
+        # 第 1 步：体素下采样（大幅减少点数，后续操作更快）
+        pcd_downsampled = pcd.voxel_down_sample(voxel_size=0.01)
 
-        # 获取 AABB
+        # 第 2 步：统计离群值去除（在下采样后的少量点上运行，快很多）
+        if len(pcd_downsampled.points) > 10:
+            pcd_downsampled, _ = pcd_downsampled.remove_statistical_outlier(
+                nb_neighbors=30, std_ratio=1.0
+            )
+
+        # 第 3 步：DBSCAN 聚类取最大簇（在下采样后只有几百个点，很快）
+        if len(pcd_downsampled.points) > 10:
+            labels = np.array(
+                pcd_downsampled.cluster_dbscan(
+                    eps=0.03, min_points=5, print_progress=False
+                )
+            )
+            if labels.max() >= 0:
+                unique_labels, counts = np.unique(
+                    labels[labels >= 0], return_counts=True
+                )
+                largest_cluster_label = unique_labels[np.argmax(counts)]
+                pcd_downsampled = pcd_downsampled.select_by_index(
+                    np.where(labels == largest_cluster_label)[0]
+                )
+                if self.cfg.get("visualize", False):
+                    global_console.log(
+                        "skill",
+                        f"[ObjectTracking] DBSCAN: {len(unique_labels)} clusters, "
+                        f"largest={counts.max()} pts (total={len(labels)}, noise={(labels == -1).sum()})",
+                    )
+
+        # 第 4 步：AABB 合理性检查 + MAD 二次过滤
         aabb = pcd_downsampled.get_axis_aligned_bounding_box()
+        aabb_extent = aabb.get_extent()
+        max_reasonable_extent = self.cfg.get("max_aabb_extent", 0.35)
+        if (
+            max(aabb_extent) > max_reasonable_extent
+            and len(pcd_downsampled.points) > 20
+        ):
+            if self.cfg.get("visualize", False):
+                global_console.log(
+                    "skill",
+                    f"[ObjectTracking] WARNING: AABB extent too large ({aabb_extent[0]:.3f}, {aabb_extent[1]:.3f}, {aabb_extent[2]:.3f}), "
+                    f"applying MAD filter (max={max_reasonable_extent})",
+                )
+            pts = np.asarray(pcd_downsampled.points)
+            median = np.median(pts, axis=0)
+            mad = np.maximum(np.median(np.abs(pts - median), axis=0), 1e-6)
+            mask = np.all(np.abs(pts - median) < 3.0 * mad, axis=1)
+            if mask.sum() > 5:
+                pcd_downsampled = pcd_downsampled.select_by_index(np.where(mask)[0])
+                aabb = pcd_downsampled.get_axis_aligned_bounding_box()
+                if self.cfg.get("visualize", False):
+                    new_extent = aabb.get_extent()
+                    global_console.log(
+                        "skill",
+                        f"[ObjectTracking] After MAD filter: extent=({new_extent[0]:.3f}, {new_extent[1]:.3f}, {new_extent[2]:.3f}), "
+                        f"points={len(pcd_downsampled.points)}",
+                    )
+
         obs_dict["policy"][f"{self.target_object}_aabb"] = aabb
 
         if self.cfg.get("visualize", False):
-            import open3d.visualization as o3d_vis
-
-            global_console.log("skill", f"aabb of {self.target_object}: {aabb}")
-            o3d_vis.draw_geometries([pcd_downsampled])
+            aabb_center = aabb.get_center()
+            aabb_extent = aabb.get_extent()
+            global_console.log(
+                "skill",
+                f"[ObjectTracking] {self.target_object} AABB: "
+                f"center=({aabb_center[0]:.4f}, {aabb_center[1]:.4f}, {aabb_center[2]:.4f}), "
+                f"extent=({aabb_extent[0]:.4f}, {aabb_extent[1]:.4f}, {aabb_extent[2]:.4f}), "
+                f"points={len(pcd_downsampled.points)}",
+            )
 
         if self.cfg.get("debug_save", False):
-            o3d.io.write_point_cloud(
-                f"masked_pointcloud_pcd_filtered_{self.target_object}_{int(time.time() * 10)}.ply",
-                pcd_filtered,
-            )
             o3d.io.write_point_cloud(
                 f"masked_pointcloud_pcd_downsampled_{self.target_object}_{int(time.time() * 1000)}.ply",
                 pcd_downsampled,

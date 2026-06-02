@@ -514,10 +514,6 @@ def main():
                                         skill_success_flag = term_cfg.func(
                                             env, **params
                                         )[0].item()
-                                        # Result may be tensor/array; try to interpret truth
-                                        # print(
-                                        #     f"[IsaacLabServer] Success item result for skill {skill_name}: {skill_success_flag}"
-                                        # )
                                     except Exception as e:
                                         print(
                                             f"[IsaacLabServer] Error evaluating success_item for skill {skill_name}: {e}"

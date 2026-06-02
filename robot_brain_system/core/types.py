@@ -3,6 +3,7 @@ Core types and enums for the robot brain system.
 """
 
 from enum import Enum
+import os
 import sys
 from typing import Any, Dict, Optional, List, Union, Callable
 from dataclasses import dataclass, field
@@ -12,6 +13,8 @@ from PIL import Image
 
 from robot_brain_system.utils.config_utils import load_config
 from robot_brain_system.ui.console import global_console
+
+_CACHED_LOG_DIR: str | None = None
 
 
 class SkillInitError(Exception):
@@ -54,6 +57,14 @@ class BaseSkill:
 
         config_path = Path(__file__).parent.parent / "conf" / "config.yaml"
         full_cfg = load_config(config_path=str(config_path), return_dict=True)
+        global _CACHED_LOG_DIR
+        if _CACHED_LOG_DIR is None:
+            _CACHED_LOG_DIR = os.environ.get(
+                "ROBOT_BRAIN_LOG_DIR",
+                full_cfg.get("monitoring", {}).get("log_dir", "./logs"),
+            )
+        self.full_cfg = full_cfg
+        self.log_dir = _CACHED_LOG_DIR
         self.cfg = full_cfg.get("skills", {}).get(self.__class__.__name__.lower(), {})
 
     def initialize(self, env):

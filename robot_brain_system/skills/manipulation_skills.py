@@ -865,9 +865,19 @@ class MoveToTarget(BaseSkill):
         self.max_rot_vel = max_rot_vel
         self.epsilon = 1e-6
         self.control_mode = "relative"  # Default control mode
-        self.delay_steps = 2  # Number of steps to delay before ending the skill
+        self.delay_steps = 3  # Number of steps to delay before ending the skill
         self.step_counter = 0  # Initialize step counter
         self.finishing = False
+        # --- 误差阈值（分三部分判断）---
+        self.xy_error_threshold = running_params.get("xy_error_threshold", 0.01)
+        self.z_error_threshold = running_params.get("z_error_threshold", 0.03)
+        self.rot_error_threshold = running_params.get("rot_error_threshold", 0.01)
+        # --- 速度平滑参数 ---
+        self.prev_delta_pos = None
+        self.prev_delta_rot = None
+        self.vel_smoothing_alpha = running_params.get(
+            "vel_smoothing_alpha", 0.4
+        )  # 速度平滑系数，越小越平滑
         if self.enable_verification:
             global_console.log(
                 "skill",
@@ -892,6 +902,8 @@ class MoveToTarget(BaseSkill):
             obs_dict = self.obj_tracker.initialize(env)
         self.filtered_target_pos = None
         self.filtered_target_quat = None
+        self.prev_delta_pos = None
+        self.prev_delta_rot = None
         return obs_dict
 
     def _verify_rotation_calculation(
@@ -954,7 +966,7 @@ class MoveToTarget(BaseSkill):
         current_pos = current_pos.to(self.device)
         current_quat = current_quat.to(self.device)
 
-        alpha = self.cfg.get("target_smoothing_alpha", 0.3)
+        alpha = self.cfg.get("target_smoothing_alpha", 0.5)
 
         # --- Position Control ---
         if self.target_pose is None:
@@ -981,10 +993,11 @@ class MoveToTarget(BaseSkill):
             # self.env.move_target_visualizer.visualize(target_center[None, ...])
             raw_target_quat = current_quat.clone()
             if self.cfg.get("visualize", False):
-                # global_console.log("skill",
-                #     f"[Skill: MoveToTarget] Target AABB 8p: {np.array2string(np.asarray(target_aabb.get_box_points()), precision=2, separator=', ')}"
-                # )
-                ...
+                global_console.log(
+                    "skill",
+                    f"[MoveToTarget][step={self.step_counter}] AABB center (raw): "
+                    f"x={target_center[0]:.4f}, y={target_center[1]:.4f}, z={target_center[2]:.4f} (z_offset={self.z_offset})",
+                )
         else:
             raw_target_pos = self.target_pos.clone()
             raw_target_quat = self.target_quat.clone()
@@ -998,29 +1011,45 @@ class MoveToTarget(BaseSkill):
         ):
             self.filtered_target_quat = raw_target_quat.clone()
 
-        self.filtered_target_pos = (
-            alpha * raw_target_pos + (1 - alpha) * self.filtered_target_pos
-        )
-        self.filtered_target_quat = (
-            alpha * raw_target_quat + (1 - alpha) * self.filtered_target_quat
-        )
+        # --- 离群帧拒绝：如果 raw_target 与 filtered_target 偏差过大，跳过此帧更新 ---
+        outlier_threshold = self.cfg.get("target_outlier_threshold", 0.1)  # 10cm
+        target_drift = torch.linalg.norm(raw_target_pos - self.filtered_target_pos)
+        if self.step_counter > 1 and target_drift > outlier_threshold:
+            # 离群帧：不更新 filtered_target，使用上一帧的值
+            if self.cfg.get("visualize", False):
+                global_console.log(
+                    "skill",
+                    f"[MoveToTarget][step={self.step_counter}] ⚠️ OUTLIER REJECTED: "
+                    f"drift={target_drift.item():.4f} > threshold={outlier_threshold}, keeping previous filtered target",
+                )
+        else:
+            # 正常帧：EMA 更新
+            self.filtered_target_pos = (
+                alpha * raw_target_pos + (1 - alpha) * self.filtered_target_pos
+            )
+            self.filtered_target_quat = (
+                alpha * raw_target_quat + (1 - alpha) * self.filtered_target_quat
+            )
 
         self.filtered_target_quat = quat_normalize(self.filtered_target_quat)
-        # 使用平滑后的目标
-        target_pos = raw_target_pos
-        target_quat = raw_target_quat
+        # 使用平滑后的目标（而非原始目标）以获得更平滑的运动
+        target_pos = self.filtered_target_pos
+        target_quat = self.filtered_target_quat
 
         if self.cfg.get("visualize", False):
-            # global_console.log("skill",
-            #     f"[Skill: MoveToTarget] Current position: {np.array2string(current_pos.cpu().numpy(), precision=2)}, Target position: {np.array2string(target_pos.cpu().numpy(), precision=2)}"
-            # )
-            # global_console.log("skill",
-            #     f"[Skill: MoveToTarget] Current quaternion: {np.array2string(current_quat.cpu().numpy(), precision=2)}, Target quaternion: {np.array2string(target_quat.cpu().numpy(), precision=2)}"
-            # )
-            ...
-        self.filtered_target_pos = (
-            alpha * raw_target_pos + (1 - alpha) * self.filtered_target_pos
-        )
+            cur = current_pos.squeeze(0)
+            raw = raw_target_pos.squeeze(0)
+            flt = target_pos.squeeze(0)
+            # 记录 raw target 与 filtered target 之间的漂移
+            drift = (raw - flt).abs()
+            global_console.log(
+                "skill",
+                f"[MoveToTarget][step={self.step_counter}] "
+                f"current: x={cur[0]:.4f}, y={cur[1]:.4f}, z={cur[2]:.4f} | "
+                f"raw_target: x={raw[0]:.4f}, y={raw[1]:.4f}, z={raw[2]:.4f} | "
+                f"filtered_target: x={flt[0]:.4f}, y={flt[1]:.4f}, z={flt[2]:.4f} | "
+                f"target_drift(raw-flt): dx={drift[0]:.4f}, dy={drift[1]:.4f}, dz={drift[2]:.4f}",
+            )
 
         pos_error = target_pos - current_pos
         desired_pos_vel = pos_error * self.pos_gain
@@ -1047,12 +1076,26 @@ class MoveToTarget(BaseSkill):
             self._verify_rotation_calculation(total_rot_vec, error_quat)
         # -- END VERIFICATION BLOCK --
 
-        # check if the delta is too small
-        if (
-            torch.linalg.norm(total_rot_vec, dim=-1) + torch.linalg.norm(pos_error)
-            < 0.03
-            or self.finishing
-        ):
+        # --- 分三部分检查误差：xy 误差、z 误差、旋转误差 ---
+        xy_error = torch.linalg.norm(pos_error[..., :2], dim=-1)  # xy 平面误差
+        z_error = torch.abs(pos_error[..., 2])  # z 轴误差
+        rot_error = torch.linalg.norm(total_rot_vec, dim=-1)  # 旋转误差
+
+        xy_converged = (xy_error < self.xy_error_threshold).all()
+        z_converged = (z_error < self.z_error_threshold).all()
+        rot_converged = (rot_error < self.rot_error_threshold).all()
+
+        global_console.log(
+            "skill",
+            f"[MoveToTarget][step={self.step_counter}] "
+            f"err: x={pos_error.squeeze(0)[0]:.4f}, y={pos_error.squeeze(0)[1]:.4f}, z={pos_error.squeeze(0)[2]:.4f} | "
+            f"xy={xy_error.item():.4f}(thr={self.xy_error_threshold}), "
+            f"z={z_error.item():.4f}(thr={self.z_error_threshold}), "
+            f"rot={rot_error.item():.4f}(thr={self.rot_error_threshold}) | "
+            f"converged: xy={'✓' if xy_converged else '✗'} z={'✓' if z_converged else '✗'} rot={'✓' if rot_converged else '✗'}",
+        )
+
+        if (xy_converged and z_converged and rot_converged) or self.finishing:
             self.finishing = True
             if self.control_mode == "relative":
                 zero_action = torch.zeros(
@@ -1071,24 +1114,66 @@ class MoveToTarget(BaseSkill):
                 "skill", "[Skill: MoveToTarget] Delta is too small, skill finishing."
             )
 
+            skill_name = (
+                "move_to_target_pose"
+                if self.target_pose is not None
+                else "move_to_target_object"
+            )
+            target_desc = (
+                self.target_pose.tolist()
+                if self.target_pose is not None
+                else self.target_object
+            )
+            gripper_desc = "打开" if self.gripper_state >= 0 else "关闭"
+            target_key = (
+                str(self.target_object).lower()
+                if self.target_object is not None
+                else ""
+            )
+            handover_done = (
+                self.target_pose is None
+                and self.gripper_state >= 0
+                and ("hand" in target_key or "palm" in target_key)
+            )
+            if handover_done:
+                reason_text = (
+                    f"{skill_name}技能已成功完成，"
+                    f"已移动到{target_desc}所在位置并打开抓夹，如果抓夹中有物体，已经成功释放。"
+                )
+            else:
+                reason_text = (
+                    f"{skill_name}技能已成功完成，"
+                    f"已经移动到{target_desc}所在位置，"
+                    f"最终抓夹状态：{gripper_desc}。"
+                )
+
             if self.delay_steps > 0:
                 self.delay_steps -= 1
                 return Action(
                     zero_action,
                     metadata={
                         "info": "success",
-                        "reason": f"end-effector is close enough to {self.target_pose if self.target_pose is not None else self.target_object}, skill finishing.",
+                        "reason": reason_text,
                     },
                 )
             return Action(
                 zero_action,
                 metadata={
                     "info": "finished",
-                    "reason": f"end-effector is close enough to {self.target_pose if self.target_pose is not None else self.target_object}, skill finished.",
+                    "reason": reason_text,
                 },
             )
 
         # Continue with the pure torch result
+        # Clamp 旋转误差，防止累积导致旋转修正量爆炸
+        max_rot_error = self.cfg.get("max_rot_error_clamp", 3.14)  # rad
+        rot_vec_norm = torch.linalg.norm(total_rot_vec, dim=-1, keepdim=True)
+        total_rot_vec = torch.where(
+            rot_vec_norm > max_rot_error,
+            total_rot_vec * (max_rot_error / (rot_vec_norm + self.epsilon)),
+            total_rot_vec,
+        )
+
         desired_rot_vel = total_rot_vec * self.rot_gain
         rot_vel_norm = torch.linalg.norm(desired_rot_vel, dim=1, keepdim=True)
         scaled_rot_vel = desired_rot_vel * torch.min(
@@ -1096,6 +1181,14 @@ class MoveToTarget(BaseSkill):
             self.max_rot_vel / (rot_vel_norm + self.epsilon),
         )
         delta_rot = scaled_rot_vel
+
+        # --- 速度平滑：对 delta_pos 和 delta_rot 进行指数移动平均 ---
+        va = self.vel_smoothing_alpha
+        if self.prev_delta_pos is not None:
+            delta_pos = va * delta_pos + (1 - va) * self.prev_delta_pos
+            delta_rot = va * delta_rot + (1 - va) * self.prev_delta_rot
+        self.prev_delta_pos = delta_pos.clone()
+        self.prev_delta_rot = delta_rot.clone()
 
         # --- Combine and create final action ---
         delta_pose_action = torch.cat([delta_pos * self.dt, delta_rot * self.dt], dim=1)
@@ -1123,10 +1216,22 @@ class MoveToTarget(BaseSkill):
             [delta_pose_action, gripper_action],
             dim=1,
         )
-        global_console.log(
-            "skill",
-            f"[MoveToTarget]: action: {np.array2string(action.cpu().numpy(), precision=2)}",
-        )
+        if self.cfg.get("visualize", False):
+            dp = delta_pos.squeeze(0)
+            dr = delta_rot.squeeze(0)
+            a = action.squeeze(0)
+            global_console.log(
+                "skill",
+                f"[MoveToTarget][step={self.step_counter}] "
+                f"delta_pos(world): dx={dp[0]:.4f}, dy={dp[1]:.4f}, dz={dp[2]:.4f} | "
+                f"delta_rot(world): rx={dr[0]:.4f}, ry={dr[1]:.4f}, rz={dr[2]:.4f} | "
+                f"action(base): [{a[0]:.3f}, {a[1]:.3f}, {a[2]:.3f}, {a[3]:.3f}, {a[4]:.3f}, {a[5]:.3f}, {a[6]:.1f}]",
+            )
+        else:
+            global_console.log(
+                "skill",
+                f"[MoveToTarget]: action: {np.array2string(action.cpu().numpy(), precision=2)}",
+            )
         return Action(action, metadata={"info": "success", "reason": "none"})
 
     def cleanup(self):
@@ -1139,7 +1244,7 @@ registry.register_skill(
     execution_mode=ExecutionMode.STEPACTION,
     name="move_to_target_object",
     function=MoveToTarget,
-    description="""Moves the robot's end-effector to the pose of the target object.
+    description="""Moves the robot's end-effector to the pose of the target object. 末端执行器最终将被移动到目标物体上方 3cm 的位置，并执行设定的 gripper_state.
 Args:
     target_object (str): The name of the target object.
     gripper_state (float, optional): Command for the gripper after arrivival. 1 means open, -1 means close. default is 1. For example, if you want to drop the object after arrivival, set it to 1. If you want to grasp the object after arrivival, set it to -1.""",

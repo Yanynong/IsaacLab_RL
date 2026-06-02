@@ -17,6 +17,7 @@ AutoTest 命令：
     /autotest all <N>        对所有 3 个场景各运行 N 次测试
 """
 
+import os
 import time
 import traceback
 import multiprocessing
@@ -56,6 +57,11 @@ class ImagePipelineTester:
         self.vlm = None
         self.cutie_model = None
         self.is_running = False
+        self.log_dir = str(cfg["monitoring"]["log_dir"])
+        self.imagepipeline_output_dir = os.path.join(self.log_dir, "imagepipeline")
+        self.autotest_output_dir = os.path.join(
+            self.log_dir, "imagepipeline_autotest"
+        )
 
         # AutoTest 支持
         self.autotest_runner = None
@@ -81,6 +87,8 @@ class ImagePipelineTester:
         """初始化测试环境"""
         try:
             global_console.log("system", "[Tester] Initializing simulator...")
+            os.makedirs(self.imagepipeline_output_dir, exist_ok=True)
+            os.makedirs(self.autotest_output_dir, exist_ok=True)
 
             # 初始化 Isaac 仿真器
             from robot_brain_system.core.isaac_simulator import IsaacSimulator
@@ -175,6 +183,7 @@ class ImagePipelineTester:
             self.sam_model_config,
             self.cutie_model,
             self.vlm,
+            output_dir=self.imagepipeline_output_dir,
         )
 
     def test_initialize_with_instruction(
@@ -223,7 +232,10 @@ class ImagePipelineTester:
 
             # 保存输入图像
             timestamp = int(time.time() * 1000)
-            input_path = f"test_input_{camera}_{timestamp}.png"
+            input_path = os.path.join(
+                self.imagepipeline_output_dir,
+                f"test_input_{camera}_{timestamp}.png",
+            )
             Image.fromarray(frame).save(input_path)
             global_console.log("info", f"[Tester] Input image saved: {input_path}")
 
@@ -457,7 +469,9 @@ class ImagePipelineTester:
 
             frame = frame_tensor[0].cpu().numpy()
             timestamp = int(time.time() * 1000)
-            path = f"capture_{camera}_{timestamp}.png"
+            path = os.path.join(
+                self.imagepipeline_output_dir, f"capture_{camera}_{timestamp}.png"
+            )
             Image.fromarray(frame).save(path)
             global_console.log("info", f"[Tester] Frame saved: {path}")
         except Exception as e:
@@ -721,7 +735,9 @@ def backend_worker(cfg: DictConfig):
 
                 # 创建 AutoTest runner（如果不存在）
                 if tester.autotest_runner is None:
-                    tester.autotest_runner = ImagePipelineAutoTest(tester)
+                    tester.autotest_runner = ImagePipelineAutoTest(
+                        tester, output_base_dir=tester.autotest_output_dir
+                    )
 
                 # 运行测试
                 if scene_arg == "all":
