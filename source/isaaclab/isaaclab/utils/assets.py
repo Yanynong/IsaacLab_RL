@@ -21,10 +21,27 @@ from typing import Literal
 import carb
 import omni.client
 
-# NUCLEUS_ASSET_ROOT_DIR = carb.settings.get_settings().get("/persistent/isaac/asset_root/cloud")
-NUCLEUS_ASSET_ROOT_DIR = (
-    "/data/shared_folder/IssacAsserts/isaacsim_assets/Assets/Isaac/4.5"
-)
+_LOCAL_NUCLEUS_ASSET_ROOT_DIR = "/data/shared_folder/IssacAsserts/isaacsim_assets/Assets/Isaac/4.5"
+
+
+def _resolve_nucleus_asset_root_dir() -> str:
+    """Resolve the asset root without invalidating the project's local asset mirror."""
+    configured_root = os.environ.get("ISAAC_NUCLEUS_ROOT_DIR")
+    if configured_root:
+        return configured_root.rstrip("/")
+
+    if os.path.isdir(_LOCAL_NUCLEUS_ASSET_ROOT_DIR):
+        return _LOCAL_NUCLEUS_ASSET_ROOT_DIR
+
+    settings_root = carb.settings.get_settings().get("/persistent/isaac/asset_root/cloud")
+    if settings_root:
+        return str(settings_root).rstrip("/")
+
+    # Keep the fallback deterministic even before Isaac Sim settings are initialized.
+    return _LOCAL_NUCLEUS_ASSET_ROOT_DIR
+
+
+NUCLEUS_ASSET_ROOT_DIR = _resolve_nucleus_asset_root_dir()
 """Path to the root directory on the Nucleus Server."""
 
 NVIDIA_NUCLEUS_DIR = f"{NUCLEUS_ASSET_ROOT_DIR}/NVIDIA"

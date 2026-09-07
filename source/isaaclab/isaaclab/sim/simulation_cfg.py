@@ -266,16 +266,13 @@ class SimulationCfg:
         updates, please set this flag to :obj:`False`.
     """
 
-    disable_contact_processing: bool = False
-    """Enable/disable contact processing. Default is False.
+    disable_contact_processing: bool | None = None
+    """Deprecated compatibility option for contact processing. Defaults to None.
 
-    By default, the physics engine processes all the contacts in the scene. However, reporting this contact
-    information can be expensive due to its combinatorial complexity. This flag allows disabling the contact
-    processing and querying the contacts manually by the user over a limited set of primitives in the scene.
-
-    .. note::
-
-        It is required to set this flag to :obj:`True` when using the TensorAPIs for contact reporting.
+    Contact processing is disabled automatically for performance and enabled when a
+    :class:`~isaaclab.sensors.ContactSensor` is created. This field is retained so
+    older environment configurations continue to load; its value no longer changes
+    simulator behavior.
     """
 
     physx: PhysxCfg = PhysxCfg()

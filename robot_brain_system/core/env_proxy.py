@@ -526,6 +526,77 @@ class EnvProxy:
             return (obs.data if obs else None), {}
         return None, {}
 
+    def set_box_joint(self, target_joint_pos: float, box_name: str = "box") -> bool:
+        """Set the battery toolbox joint state directly on the simulator server."""
+        response = self._simulator._send_command_and_recv(
+            {
+                "command": "set_box_joint",
+                "box_name": box_name,
+                "target_joint_pos": float(target_joint_pos),
+            }
+        )
+        if response and response.get("success"):
+            self._scene_cache_valid = False
+            self.clear_observation_buffer()
+            return True
+        print(f"[EnvProxy] Failed to set box joint: {response}")
+        return False
+
+    def reset_action_manager_state(self) -> bool:
+        """Clear task action history and controller caches without resetting the scene."""
+        response = self._simulator._send_command_and_recv(
+            {"command": "reset_action_manager_state"}
+        )
+        if response and response.get("success"):
+            self.clear_observation_buffer()
+            return True
+        print(f"[EnvProxy] Failed to reset action manager state: {response}")
+        return False
+
+    def reset_battery_drop_detector(self) -> bool:
+        """Start drop tracking for a new assemble_battery skill run."""
+        response = self._simulator._send_command_and_recv(
+            {"command": "reset_battery_drop_detector"}
+        )
+        if response and response.get("success"):
+            return True
+        print(f"[EnvProxy] Failed to reset battery drop detector: {response}")
+        return False
+
+    def inject_battery_drop(
+        self,
+        z_offset: Optional[float] = None,
+        downward_velocity: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Move the held battery downward without resetting the arm or scene.
+
+        This is a deterministic test hook for the manual-drop recovery flow.
+        Natural/manual GUI drops are detected by the same server-side detector
+        and do not need to call this method.
+        """
+        command: Dict[str, Any] = {"command": "inject_battery_drop"}
+        if z_offset is not None:
+            command["z_offset"] = float(z_offset)
+        if downward_velocity is not None:
+            command["downward_velocity"] = float(downward_velocity)
+        response = self._simulator._send_command_and_recv(command)
+        if response and response.get("success"):
+            self.clear_observation_buffer()
+            return response
+        raise RuntimeError(f"Failed to inject battery drop: {response}")
+
+    def wait_for_battery_stable(self) -> Dict[str, Any]:
+        """Hold the current robot pose and wait for the dropped battery to settle."""
+        response = self._simulator._send_command_and_recv(
+            {"command": "wait_battery_stable"}
+        )
+        if not response or not response.get("success"):
+            raise RuntimeError(
+                f"Failed while waiting for battery stability: {response}"
+            )
+        self.clear_observation_buffer()
+        return response
+
     def get_latest_observation(self):
         """
         Get the latest observation from SERVER and automatically buffer it.
@@ -865,6 +936,74 @@ class ObjectProxy(DynamicProxyMixin):
         )
         if not response or not response.get("success"):
             print(f"[ObjectProxy] Failed to set joint velocity target: {response}")
+
+    def get_joint_control_info(self) -> Dict[str, Any]:
+        """Return read-only joint state, limits, defaults and control timing."""
+        response = self._simulator._send_command_and_recv(
+            {
+                "command": "get_robot_joint_control_info",
+                "robot_name": self._object_name,
+            }
+        )
+        if not response or not response.get("success"):
+            raise RuntimeError(
+                f"Failed to query joint control info for {self._object_name}: {response}"
+            )
+
+        info = {
+            "joint_names": list(response["joint_names"]),
+            "control_dt": float(response["control_dt"]),
+        }
+        for key in (
+            "joint_pos",
+            "joint_vel",
+            "default_joint_pos",
+            "soft_joint_pos_limits",
+        ):
+            info[key] = torch.as_tensor(
+                response[key], device=self._env_proxy.device, dtype=torch.float32
+            )
+        return info
+
+    def drive_joint_targets(
+        self,
+        position: torch.Tensor,
+        velocity: torch.Tensor,
+        joint_ids: torch.Tensor | List[int] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply joint targets and advance one real physics control step.
+
+        Unlike :meth:`write_joint_state_to_sim`, this does not overwrite the
+        articulation state. The server advances the actuator and physics
+        simulation while keeping the task action manager from replacing the
+        recovery target.
+        """
+        command = {
+            "command": "drive_robot_joint_targets",
+            "robot_name": self._object_name,
+            "pos_target": position.detach().cpu().numpy().tolist(),
+            "vel_target": velocity.detach().cpu().numpy().tolist(),
+        }
+        if joint_ids is not None:
+            command["joint_ids"] = torch.as_tensor(
+                joint_ids, dtype=torch.long
+            ).cpu().tolist()
+        response = self._simulator._send_command_and_recv(command)
+        if not response or not response.get("success"):
+            raise RuntimeError(
+                f"Failed to physically drive joint targets for {self._object_name}: {response}"
+            )
+        joint_pos = torch.as_tensor(
+            response["joint_pos"],
+            device=self._env_proxy.device,
+            dtype=position.dtype,
+        )
+        joint_vel = torch.as_tensor(
+            response["joint_vel"],
+            device=self._env_proxy.device,
+            dtype=velocity.dtype,
+        )
+        return joint_pos, joint_vel
 
     def write_joint_state_to_sim(self, position: torch.Tensor, velocity: torch.Tensor):
         """Write robot joint state directly to simulation (for robot objects)."""

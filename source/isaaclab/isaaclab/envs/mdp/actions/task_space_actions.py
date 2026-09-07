@@ -177,9 +177,17 @@ class DifferentialInverseKinematicsAction(ActionTerm):
             joint_pos_des = joint_pos.clone()
         # set the joint position command
         self._asset.set_joint_position_target(joint_pos_des, self._joint_ids)
+        if self._ik_controller.gravity_compensation_enabled:
+            gravity_effort = (
+                self._ik_controller.gravity_compensation_effort
+                if ee_quat_curr.norm() != 0
+                else torch.zeros_like(joint_pos)
+            )
+            self._asset.set_joint_effort_target(gravity_effort, self._joint_ids)
 
     def reset(self, env_ids: Sequence[int] | None = None) -> None:
         self._raw_actions[env_ids] = 0.0
+        self._ik_controller.reset(env_ids)
 
     """
     Helper functions.

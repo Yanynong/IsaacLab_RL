@@ -36,6 +36,7 @@ class SkillExecutorClient:
         skill_registry: SkillRegistry,
         env_proxy: EnvProxy,
         input_queue: queue.Queue = None,
+        config: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize client-side skill executor.
@@ -47,6 +48,7 @@ class SkillExecutorClient:
         self.enable_alice = False
         self.registry = skill_registry
         self.env_proxy = env_proxy
+        self.config = config or {}
 
         # Current skill state
         self.current_skill: Optional[Callable] = None
@@ -68,10 +70,14 @@ class SkillExecutorClient:
         self.execution_lock = threading.Lock()
         self.skill_step_interval = 0.0001  # 50 Hz (20ms)
 
-        # alice
-        self.alice_control = AliceControl(mode="dynamic")
-        self.alice_control.initialize(self.env_proxy)
-        self.enable_alice = True
+        # Alice is only present in the original toolbox/wrench scene. Battery
+        # tasks run with the UR5 scene and should skip this controller.
+        alice_cfg = self.config.get("skills", {}).get("alicecontrol", {})
+        self.alice_control = None
+        self.enable_alice = bool(alice_cfg.get("enabled", True))
+        if self.enable_alice:
+            self.alice_control = AliceControl(mode="dynamic")
+            self.alice_control.initialize(self.env_proxy)
 
         # --- [新增] 录制状态变量 ---
         self.is_recording = False
@@ -144,10 +150,22 @@ class SkillExecutorClient:
         try:
             from robot_brain_system.core.types import ExecutionMode
 
-            if skill_name == "move_box_to_suitable_position":
+            # if skill_name == "move_box_to_suitable_position":
+            #     self.env_proxy._simulator.set_env_decimation(10)
+            # else:
+            #     self.env_proxy._simulator.set_env_decimation(5)
+            if skill_name in ("open_battery_box", "assemble_battery"):
+                self.env_proxy._simulator.set_env_decimation(3)
+            elif skill_name == "move_box_to_suitable_position":
                 self.env_proxy._simulator.set_env_decimation(10)
             else:
                 self.env_proxy._simulator.set_env_decimation(5)
+
+            if skill_name == "assemble_battery":
+                if not self.env_proxy.reset_battery_drop_detector():
+                    raise RuntimeError(
+                        "Failed to initialize battery drop detection"
+                    )
 
             if skill_def.execution_mode == ExecutionMode.STEPACTION:
                 # Set skill name BEFORE creating instance so initialization can use it
@@ -440,10 +458,13 @@ class SkillExecutorClient:
                         action.metadata = {}
                     action.metadata.setdefault("skill_name", self.current_skill_name)
 
-                    # Check for update_only mode (e.g., HumanIntervention skill)
-                    # In this mode, we only call env_proxy.update() instead of step()
-                    # This lets the server handle zero_action automatically
-                    if action.metadata.get("update_only") and action.data is None:
+                    # Some code skills apply a dedicated low-level control step
+                    # atomically on the server. Do not advance or overwrite that
+                    # command with a second environment action.
+                    if action.metadata.get("step_applied") and action.data is None:
+                        pass
+                    # Check for update_only mode (e.g., HumanIntervention skill).
+                    elif action.metadata.get("update_only") and action.data is None:
                         # Just update simulation without stepping with action
                         self.env_proxy.update(return_obs=False)
                     else:
@@ -474,6 +495,22 @@ class SkillExecutorClient:
                                 obs, reward, terminated, truncated, info = step_result
                                 if self.is_recording:
                                     self._save_obs_frame(obs)
+                                if isinstance(info, dict) and info.get(
+                                    "battery_dropped"
+                                ):
+                                    details = info.get("battery_drop_details", {})
+                                    with self.execution_lock:
+                                        self.status = SkillStatus.FAILED
+                                        self.status_info = (
+                                            "battery_dropped_preserve_scene: "
+                                            f"{details}"
+                                        )
+                                    self.print(
+                                        "[SkillExecutorClient] Battery dropped during "
+                                        "assemble_battery; stopping the current action "
+                                        "chunk for an in-place re-grasp."
+                                    )
+                                    break
                                 if isinstance(info, dict) and info.get("skill_success"):
                                     with self.execution_lock:
                                         self.status = SkillStatus.COMPLETED
@@ -486,6 +523,8 @@ class SkillExecutorClient:
                                     break
                             if chunk_id == 15 or self.is_executing is False:
                                 break
+                        if self.status != SkillStatus.RUNNING:
+                            break
                 # Check if skill finished
                 if new_status != SkillStatus.RUNNING:
                     self.print(
@@ -520,10 +559,20 @@ class SkillExecutorClient:
 
     def move_alice_to_operation_position(self):
         """Move Alice to operation position using AliceControl."""
+        if not self.enable_alice or self.alice_control is None:
+            self.print(
+                "[SkillExecutorClient] Alice control disabled; skip operation position move."
+            )
+            return
         self.alice_control.move_to_operation_position()
 
     def move_alice_to_play_position(self):
         """Move Alice to play position using AliceControl."""
+        if not self.enable_alice or self.alice_control is None:
+            self.print(
+                "[SkillExecutorClient] Alice control disabled; skip play position move."
+            )
+            return
         self.alice_control.move_to_play_position()
 
     def start_recording(self, keys: List[str], save_root: str = "camera_data"):
@@ -625,7 +674,9 @@ class SkillExecutorClient:
 
 
 def create_skill_executor_client(
-    skill_registry: SkillRegistry, env_proxy: EnvProxy
+    skill_registry: SkillRegistry,
+    env_proxy: EnvProxy,
+    config: Optional[Dict[str, Any]] = None,
 ) -> SkillExecutorClient:
     """
     Factory function to create client-side skill executor.
@@ -637,4 +688,4 @@ def create_skill_executor_client(
     Returns:
         SkillExecutorClient instance
     """
-    return SkillExecutorClient(skill_registry, env_proxy)
+    return SkillExecutorClient(skill_registry, env_proxy, config=config)

@@ -50,12 +50,64 @@ class DifferentialIKControllerCfg:
         - "lambda_val": Damping coefficient (default: 0.01).
     """
 
+    gravity_compensation: bool = False
+    """Enable gravity compensation effort feed-forward. Defaults to False."""
+
+    gravity_method: Literal["approximate", "pinocchio"] = "approximate"
+    """Gravity model. Pinocchio is imported only when this method is enabled and evaluated."""
+
+    gravity_direction: tuple[float, float, float] = (0.0, 0.0, -9.81)
+    """Gravity acceleration vector used by the approximate payload model."""
+
+    load_mass: float = 0.0
+    """End-effector payload mass in kilograms. Defaults to zero."""
+
+    gravity_gain: float = 1.0
+    """Scale applied to the computed gravity effort."""
+
+    pinocchio_model_path: str | None = None
+    """URDF path used by exact Pinocchio compensation."""
+
+    dls_world_to_base_rotation: tuple[tuple[float, float, float], ...] | None = (
+        (0.0, -1.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+    )
+    """Optional rotation applied to DLS pose errors.
+
+    The default preserves the project's UR5 world-to-base mapping. Set to None
+    to use pose errors without a frame rotation.
+    """
+
+    recording_enabled: bool = False
+    """Enable optional IK diagnostics recording. Defaults to False."""
+
+    recording_dir: str = "recordings/isaaclab/ik"
+    """Directory used only when IK recording is enabled."""
+
+    recording_dt: float = 0.01
+    """Sampling interval stored by the IK recorder."""
+
+    recording_auto_save_after: float | None = None
+    """Save once after this duration, or never save automatically when None."""
+
     def __post_init__(self):
         # check valid input
         if self.command_type not in ["position", "pose"]:
             raise ValueError(f"Unsupported inverse-kinematics command: {self.command_type}.")
         if self.ik_method not in ["pinv", "svd", "trans", "dls"]:
             raise ValueError(f"Unsupported inverse-kinematics method: {self.ik_method}.")
+        if self.gravity_method not in ["approximate", "pinocchio"]:
+            raise ValueError(f"Unsupported gravity compensation method: {self.gravity_method}.")
+        if self.load_mass < 0.0:
+            raise ValueError("Payload mass must be non-negative.")
+        if self.dls_world_to_base_rotation is not None:
+            if len(self.dls_world_to_base_rotation) != 3 or any(
+                len(row) != 3 for row in self.dls_world_to_base_rotation
+            ):
+                raise ValueError("dls_world_to_base_rotation must be a 3x3 matrix or None.")
+        if self.recording_auto_save_after is not None and self.recording_auto_save_after <= 0.0:
+            raise ValueError("recording_auto_save_after must be positive or None.")
         # default parameters for different inverse kinematics approaches.
         default_ik_params = {
             "pinv": {"k_val": 1.0},

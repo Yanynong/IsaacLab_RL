@@ -20,7 +20,7 @@ from isaaclab.assets.articulation import ArticulationCfg
 # 蓝色工具箱
 BLUE_TOOLBOX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/IssacAsserts/Projects/tools/blue_toolbox.usd",
+        usd_path="/home/yyn/env_assets/Collected_red_toolbox/blue_toolbox.usd",
         scale=(1.2, 1.2, 1.2),
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
@@ -55,7 +55,7 @@ BLUE_TOOLBOX_CFG = ArticulationCfg(
 # 橙色工具箱
 ORANGE_TOOLBOX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/IssacAsserts/Projects/tools/orange_toolbox.usd",
+        usd_path="/home/yyn/env_assets/Collected_red_toolbox/orange_toolbox.usd",
         scale=(1.2, 1.2, 1.2),
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
@@ -90,7 +90,7 @@ ORANGE_TOOLBOX_CFG = ArticulationCfg(
 # 绿色工具箱
 GREEN_TOOLBOX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/IssacAsserts/Projects/tools/green_toolbox.usd",
+        usd_path="/home/yyn/env_assets/Collected_red_toolbox/green_toolbox.usd",
         scale=(1.2, 1.2, 1.2),
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(

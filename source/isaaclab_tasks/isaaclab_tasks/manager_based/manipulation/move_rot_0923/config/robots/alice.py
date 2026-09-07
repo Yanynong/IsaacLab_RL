@@ -18,7 +18,7 @@ from isaaclab.assets.articulation import ArticulationCfg
 ##
 ALICE_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/IssacAsserts/Projects/PN_Stickman_v12_ThumbInward_joint_link.usd",
+        usd_path="/home/yyn/env_assets/Alice/PN_Stickman_v12_ThumbInward_joint_link.usd",
         # activate_contact_sensors=True,
         scale=(0.01, 0.01, 0.01),
         rigid_props=sim_utils.RigidBodyPropertiesCfg(

@@ -36,6 +36,42 @@ if TYPE_CHECKING:
     from robot_brain_system.core.skill_manager import SkillRegistry
 
 
+POLICY_CAMERA_PRIORITY = [
+    ("camera_side", "side view"),
+    ("camera_top", "top view"),
+    ("camera_wrist", "wrist view"),
+    ("camera_left", "left view"),
+    ("inspector_side", "inspector side view"),
+    ("inspector_top", "inspector top view"),
+]
+
+
+def _tensor_to_pil_image(value: Any) -> Image.Image:
+    array = value[0].detach().cpu().numpy() if hasattr(value, "detach") else value[0]
+    return Image.fromarray(array)
+
+
+def collect_policy_images(observation: Observation, max_images: int = 3) -> List[tuple[str, Image.Image]]:
+    policy = observation.data.get("policy", {})
+    images: List[tuple[str, Image.Image]] = []
+    used_keys = set()
+    for key, title in POLICY_CAMERA_PRIORITY:
+        if key in policy:
+            images.append((title, _tensor_to_pil_image(policy[key])))
+            used_keys.add(key)
+            if len(images) >= max_images:
+                return images
+    for key, value in policy.items():
+        if key in used_keys or not key.startswith("camera_"):
+            continue
+        images.append((key, _tensor_to_pil_image(value)))
+        if len(images) >= max_images:
+            return images
+    if not images:
+        raise KeyError(f"No camera images found in policy observation. Available keys: {list(policy.keys())}")
+    return images
+
+
 @dataclass
 class BrainState:
     """
@@ -489,26 +525,21 @@ class QwenVLBrain:
         #     contents=[f"skill execution result: {skill_info['result']}"]
         # )
 
-        camera_side_image = Image.fromarray(
-            obs.data["policy"]["inspector_side"][0].cpu().numpy()
-        )
-        camera_front_image = Image.fromarray(
-            obs.data["policy"]["inspector_top"][0].cpu().numpy()
-        )
-        camera_left_image = Image.fromarray(
-            obs.data["policy"]["camera_left"][0].cpu().numpy()
-        )
+        scene_images = collect_policy_images(obs, max_images=3)
+        while len(scene_images) < 3:
+            scene_images.append(scene_images[-1])
+        (camera_side_title, camera_side_image), (camera_left_title, camera_left_image), (camera_front_title, camera_front_image) = scene_images[:3]
 
         # visualization
         fig, axs = plt.subplots(1, 3, figsize=(15, 5))
         axs[0].imshow(camera_side_image)
-        axs[0].set_title("left side view")
+        axs[0].set_title(camera_side_title)
         axs[0].axis("off")
         axs[2].imshow(camera_front_image)
-        axs[2].set_title("right front view")
+        axs[2].set_title(camera_front_title)
         axs[2].axis("off")
         axs[1].imshow(camera_left_image)
-        axs[1].set_title("left side zoom in view")
+        axs[1].set_title(camera_left_title)
         axs[1].axis("off")
         plt.tight_layout()
         out_path = os.path.join(
@@ -544,11 +575,11 @@ class QwenVLBrain:
             memory_content if len(memory_content) else ["No visual evidence available."]
         )
         content.append("## Current Scene Images:\n")
-        content.append("### left side view:\n")
+        content.append(f"### {camera_side_title}:\n")
         content.append(camera_side_image)
-        content.append("### left side zoom in view:\n")
+        content.append(f"### {camera_left_title}:\n")
         content.append(camera_left_image)
-        content.append("### right side view:\n")
+        content.append(f"### {camera_front_title}:\n")
         content.append(camera_front_image)
         content.append(
             (
@@ -629,24 +660,19 @@ class QwenVLBrain:
                 text_prompt = self._format_user_prompt_for_replanning(
                     task, current_plan, skill_history, observation, human_feedback
                 )
-                camera_side_image = Image.fromarray(
-                    observation.data["policy"]["inspector_side"][0].cpu().numpy()
-                )
-                camera_front_image = Image.fromarray(
-                    observation.data["policy"]["inspector_top"][0].cpu().numpy()
-                )
-                camera_left_image = Image.fromarray(
-                    observation.data["policy"]["camera_left"][0].cpu().numpy()
-                )
+                scene_images = collect_policy_images(observation, max_images=3)
+                while len(scene_images) < 3:
+                    scene_images.append(scene_images[-1])
+                (camera_side_title, camera_side_image), (camera_left_title, camera_left_image), (camera_front_title, camera_front_image) = scene_images[:3]
                 fig, axs = plt.subplots(1, 3, figsize=(15, 5))
                 axs[0].imshow(camera_side_image)
-                axs[0].set_title("left side view")
+                axs[0].set_title(camera_side_title)
                 axs[0].axis("off")
                 axs[2].imshow(camera_front_image)
-                axs[2].set_title("right front view")
+                axs[2].set_title(camera_front_title)
                 axs[2].axis("off")
                 axs[1].imshow(camera_left_image)
-                axs[1].set_title("left side zoom in view")
+                axs[1].set_title(camera_left_title)
                 axs[1].axis("off")
                 buf = io.BytesIO()
                 fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0)
@@ -1394,22 +1420,21 @@ class QwenVLBrain:
             return self._mock_monitoring_decision(task, current_skill, obs_history)
         assert type(obs_history) is list
         try:
+            latest_images = collect_policy_images(obs_history[-1], max_images=2)
+            while len(latest_images) < 2:
+                latest_images.append(latest_images[-1])
+            (inspect_title, inspect_image), (front_title, front_image) = latest_images[:2]
+
             if self.visualize:
-                inspector_rgb = (
-                    obs_history[-1].data["policy"]["inspector_side"][0].cpu().numpy()
-                )
-                front_rgb = (
-                    obs_history[-1].data["policy"]["inspector_top"][0].cpu().numpy()
-                )
                 import matplotlib.pyplot as plt
 
-                fig, axs = plt.subplots(1, 2, figsize=(10, 5))  # 创建 1 行 2 列的子图
-                axs[0].imshow(inspector_rgb)
+                fig, axs = plt.subplots(1, 2, figsize=(10, 5))
+                axs[0].imshow(inspect_image)
                 axs[0].axis("off")
-                axs[0].set_title("Inspector View")
-                axs[1].imshow(front_rgb)
+                axs[0].set_title(inspect_title)
+                axs[1].imshow(front_image)
                 axs[1].axis("off")
-                axs[1].set_title("Front View")
+                axs[1].set_title(front_title)
                 plt.tight_layout()
                 plt.savefig(
                     os.path.join(
@@ -1434,25 +1459,11 @@ class QwenVLBrain:
             indices.sort()
             # 提取帧
             for frame_index in indices:
-                # self.print(
-                #     f"[QwenVLBrain] obs_shape: { {key: val.shape for key, val in obs_history[frame_index].data['policy'].items() if isinstance(val, torch.Tensor)} }, "
-                # )
-                video_frames_inspect.append(
-                    Image.fromarray(
-                        obs_history[frame_index]
-                        .data["policy"]["inspector_side"][0]
-                        .cpu()
-                        .numpy()
-                    )
-                )
-                video_frames_front.append(
-                    Image.fromarray(
-                        obs_history[frame_index]
-                        .data["policy"]["inspector_top"][0]
-                        .cpu()
-                        .numpy()
-                    )
-                )
+                frame_images = collect_policy_images(obs_history[frame_index], max_images=2)
+                while len(frame_images) < 2:
+                    frame_images.append(frame_images[-1])
+                video_frames_inspect.append(frame_images[0][1])
+                video_frames_front.append(frame_images[1][1])
             if self.visualize:
                 # 获取原始视频帧率（示例值，需根据实际情况替换）
                 original_fps = 2
@@ -1517,14 +1528,13 @@ class QwenVLBrain:
                         loop=0,
                         optimize=False,  # 保留图像质量
                     )
-            image_data = Image.fromarray(inspector_rgb)
-            task.image = image_data  # Update task with image
-            # Prepare input for the model adapte
+            task.image = inspect_image  # Update task with image
+            # Prepare input for the model adapter
             self.monitor_memory.add_user_input(
                 contents=[
-                    "belowing is current scene observation from side camera",
+                    f"belowing is current scene observation from {inspect_title}",
                     video_frames_inspect,
-                    "belowing is current scene observation from front camera",
+                    f"belowing is current scene observation from {front_title}",
                     video_frames_front,
                 ]
             )
@@ -1672,7 +1682,8 @@ class QwenVLBrain:
             "1. **Analyze Preconditions:** Carefully analyze the task and the initial state (from the image) to determine the necessary preconditions for each step.\n"
             "2. **Logical Order:** Ensure the sequence of skills is logical. For example, interacting with a container must happen before taking an object from it.\n"
             "3. **Follow Skill Instructions:** Pay close attention to the instructions within each skill's description.\n"
-            "4. **Plan-time human intervention rule:** Only add `human_intervention` when the task cannot even start with the current scene (key objects/containers absent or unreachable). In that case, make it the first and only step so the system waits for human setup; later skills will be generated after human feedback via replanning.\n\n"
+            "4. **Battery toolbox task rule:** If the task mentions opening a toolbox/box and grasping or placing a battery, use `open_battery_box` first, then `assemble_battery`. Do not use the wrench/spanner skills (`open_box`, `grasp_spanner`) for battery tasks.\n"
+            "5. **Plan-time human intervention rule:** Only add `human_intervention` when the task cannot even start with the current scene (key objects/containers absent or unreachable). In that case, make it the first and only step so the system waits for human setup; later skills will be generated after human feedback via replanning.\n\n"
             "**Output Format:**\n"
             "Provide the execution plan as a JSON array. Each object must include:\n"
             "- `step`: Sequential integer starting from 1\n"
@@ -1681,6 +1692,14 @@ class QwenVLBrain:
             "DO NOT USE any placeholder values in the JSON.\n"
             "BEFORE JSON CONTENT, include a brief explanation of your reasoning including your analysis of the scene and task.\n\n"
             "**Example 1:**\n"
+            "reasoning: The task is to open the toolbox, grasp the battery inside, and place it into the target location. Opening the container must happen before grasping the battery, and this is the battery task, not the wrench/spanner task. Therefore use `open_battery_box` followed by `assemble_battery`.\n"
+            "```json\n"
+            "[\n"
+            '    {"step": 1, "method": "open_battery_box", "params": {}},\n'
+            '    {"step": 2, "method": "assemble_battery", "params": {}}\n'
+            "]\n"
+            "```\n"
+            "\n**Example 2:**\n"
             "reasoning: The task is to rotate the red toolbox on the table so that the button faces the robot arm, then press the yellow button to open the toolbox, retrieve the yellow wrench from inside, and hand it to the palm. The toolbox is already fully inside the green marker frame. However, checking the button's location: the robot arm is on the right side of the image. The toolbox is rectangular with multiple faces - front (facing down/viewer), back, left side, right side (facing robot), top, and bottom. Looking at the image, the yellow button is located on the FRONT face of the toolbox (the long edge facing toward the viewer/bottom of image), NOT on the right-side narrow edge facing the robot. The `open_box` skill requires the button to be on the right-side face (the narrow edge closest to the robot arm on the right). Therefore, the box needs to be rotated 90 degrees using `move_box_to_suitable_position` first. After that, the box can be opened, the wrench grasped, and finally handed over.\n"
             "```json\n"
             "[\n"
@@ -1690,7 +1709,7 @@ class QwenVLBrain:
             '    {"step": 4, "method": "move_to_target_object", "params": {"target_object": "hand"}}\n'
             "]\n"
             "```\n"
-            "\n**Example 2:**\n"
+            "\n**Example 3:**\n"
             "reasoning: The task asks to grasp the tool, but the scene shows an empty workspace (no container or tool present). We must first request human help to place the items, then replan after feedback.\n"
             "```json\n"
             "[\n"
@@ -1833,16 +1852,53 @@ class QwenVLBrain:
             f"Execution Summary (visual evidence analysis): {last_skill_info.get('execution_summary', 'No summary as it complete success')}"
         )
 
-        eef_pos_str = np.array2string(
-            observation.data["policy"]["eef_pos"].cpu().numpy(),
-            precision=3,
-            separator=", ",
-        )
-        eef_quat_str = np.array2string(
-            observation.data["policy"]["eef_quat"].cpu().numpy(),
-            precision=3,
-            separator=", ",
-        )
+        policy_obs = observation.data.get("policy", {})
+        robot_state_lines = []
+        if "eef_pos" in policy_obs and "eef_quat" in policy_obs:
+            eef_pos_str = np.array2string(
+                policy_obs["eef_pos"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            eef_quat_str = np.array2string(
+                policy_obs["eef_quat"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            robot_state_lines.append(f"- pose: {eef_pos_str}, quat: {eef_quat_str}")
+        if "eef_pos_gripper" in policy_obs and "eef_quat" in policy_obs:
+            eef_pos_gripper_str = np.array2string(
+                policy_obs["eef_pos_gripper"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            eef_quat_str = np.array2string(
+                policy_obs["eef_quat"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            robot_state_lines.append(
+                f"- gripper pose: {eef_pos_gripper_str}, quat: {eef_quat_str}"
+            )
+        if "joint_pos" in policy_obs:
+            joint_pos_str = np.array2string(
+                policy_obs["joint_pos"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            robot_state_lines.append(f"- joint_pos: {joint_pos_str}")
+        if "gripper_pos" in policy_obs:
+            gripper_pos_str = np.array2string(
+                policy_obs["gripper_pos"].cpu().numpy(),
+                precision=3,
+                separator=", ",
+            )
+            robot_state_lines.append(f"- gripper_pos: {gripper_pos_str}")
+        if not robot_state_lines:
+            robot_state_lines.append(
+                f"- available policy keys: {list(policy_obs.keys())}"
+            )
+        robot_state_text = "\n".join(robot_state_lines)
 
         # 构建动态部分
         prompt = f"## Original Task\n{task.description}\n\n"

@@ -121,6 +121,19 @@ def joint_pos_rel(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityC
     return asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
 
 
+def arm_joint_pos_rel(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """Return relative positions for the first six selected arm joints.
+
+    The selection is applied before the six-axis slice so callers can choose a
+    joint subset while retaining the UR5 arm-only observation shape.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    joint_pos_rel = (
+        asset.data.joint_pos[:, asset_cfg.joint_ids] - asset.data.default_joint_pos[:, asset_cfg.joint_ids]
+    )
+    return joint_pos_rel[:, :6]
+
+
 def joint_pos_limit_normalized(
     env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
 ) -> torch.Tensor:

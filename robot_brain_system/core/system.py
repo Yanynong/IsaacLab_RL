@@ -22,7 +22,7 @@ from .types import (
     SkillStatus,
 )
 from .isaac_simulator import IsaacSimulator
-from .brain import QwenVLBrain
+from .brain import QwenVLBrain, collect_policy_images
 from .skill_manager import get_skill_registry
 from .skill_executor_client import SkillExecutorClient
 from ..ui.console import global_console
@@ -47,6 +47,10 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         self.log_path = config["monitoring"]["log_dir"]
         self.state = SystemState()
         self.pending_human_feedback: Optional[str] = None  # 存储待处理的人类反馈
+        self.battery_open_retry_count = 0
+        self.battery_assemble_retry_count = 0
+        self.battery_drop_retry_count = 0
+        self.battery_pending_recovery: Optional[Dict[str, Any]] = None
         self.scene_mode = self.config.get("simulator", {}).get("scene_mode", "default")
         self.scene_ready = self.scene_mode != "missing_box_human_intervention_test"
 
@@ -156,6 +160,7 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 self.skill_registry,
                 self.env_proxy,
                 input_queue=self.console.input_queue,  # [NEW] 传入输入队列引用
+                config=self.config,
             )
             self.console.log("system", "SkillExecutorClient created successfully.")
 
@@ -295,16 +300,15 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 self.state.status = SystemStatus.ERROR
                 self.state.error_message = "No observations available"
                 return False
-            inspector_rgb = obs.data["policy"]["inspector_side"][0].cpu().numpy()
+            image_data = collect_policy_images(obs, max_images=1)[0][1]
             if self.visualize:
                 import matplotlib.pyplot as plt
 
-                plt.imshow(inspector_rgb)
+                plt.imshow(image_data)
                 plt.axis("off")
                 plt.savefig(
                     os.path.join(self.log_path, f"{time.time()}_execute_task_input.png")
                 )
-            image_data = Image.fromarray(inspector_rgb)
 
             # Brain 解析并存储任务
             task = self.brain.parse_task(instruction, image_data)
@@ -526,6 +530,10 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
 
         # 4. Clear pending human feedback
         self.pending_human_feedback = None
+        self.battery_open_retry_count = 0
+        self.battery_assemble_retry_count = 0
+        self.battery_drop_retry_count = 0
+        self.battery_pending_recovery = None
 
         # 5. Clear EnvProxy observation buffer if exists
         if self.env_proxy:
@@ -647,6 +655,329 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         # Note: Observation history is now managed by EnvProxy buffer,
         # which is cleared automatically before each skill starts
 
+    def _is_battery_flow_enabled(self) -> bool:
+        return bool(self.config.get("task", {}).get("battery_open_retry", True))
+
+    def _is_battery_recovery_enabled(self) -> bool:
+        return bool(self.config.get("task", {}).get("battery_recovery_enabled", True))
+
+    def _prepare_battery_phase_environment(self, box_joint_pos: float, phase_name: str) -> bool:
+        self.console.log(
+            "system",
+            f"[BatteryFlow] Resetting environment for {phase_name}; boxjoint={box_joint_pos}",
+        )
+        if not self.reset_simulation(None):
+            self.console.log("error", f"[BatteryFlow] Failed to reset simulation for {phase_name}")
+            return False
+        if not self.env_proxy.set_box_joint(box_joint_pos):
+            self.console.log("error", f"[BatteryFlow] Failed to set boxjoint for {phase_name}")
+            return False
+        self.env_proxy.clear_observation_buffer()
+        return True
+
+    def _start_battery_recovery(
+        self,
+        next_skill_name: str,
+        box_joint_pos_after_recovery: float,
+        phase_name_after_recovery: str,
+        *,
+        reset_environment_after_recovery: bool = True,
+        required: bool = False,
+    ) -> bool:
+        if not required and not self._is_battery_recovery_enabled():
+            if reset_environment_after_recovery:
+                prepared = self._prepare_battery_phase_environment(
+                    box_joint_pos_after_recovery, phase_name_after_recovery
+                )
+            else:
+                self.env_proxy.clear_observation_buffer()
+                prepared = True
+            self.skill_executor.status = SkillStatus.IDLE
+            self.skill_executor.status_info = ""
+            self.skill_executor._reset_current_skill_state()
+            return prepared
+
+        task_config = self.config.get("task", {})
+        recovery_defaults = {
+            "max_joint_velocity": 0.5,
+            "min_trajectory_duration": 2.0,
+            "position_tolerance": 0.05,
+            "velocity_tolerance": 0.08,
+            "settle_steps": 8,
+            "settle_max_steps": 180,
+            "gripper_min_steps": 20,
+            "gripper_stable_steps": 5,
+            "gripper_max_steps": 60,
+            "gripper_driver_tolerance": 0.12,
+            "diagnostics_interval": 10,
+        }
+        parameters = {
+            name: task_config.get(f"battery_recovery_{name}", default)
+            for name, default in recovery_defaults.items()
+        }
+        self.battery_pending_recovery = {
+            "next_skill_name": next_skill_name,
+            "box_joint_pos": box_joint_pos_after_recovery,
+            "phase_name": phase_name_after_recovery,
+            "reset_environment": reset_environment_after_recovery,
+        }
+        recovery_skill = {
+            "name": "recover_battery_home",
+            "parameters": parameters,
+            "index": -1,
+            "description": "Physically recover UR5 to its default pose before the next battery phase.",
+            "criterion": {},
+            "enable_monitoring": False,
+        }
+        self.console.log(
+            "system",
+            f"[BatteryFlow] Physically returning UR5 home before {next_skill_name}.",
+        )
+        obs = self.env_proxy.get_latest_observation()
+        obs_dict = obs.data if obs else {}
+        self.state.skill_history.append(recovery_skill)
+        success, _ = self.skill_executor.initialize_skill(
+            "recover_battery_home",
+            parameters=parameters,
+            policy_device=self.config.get("policy_device", "cuda"),
+            obs_dict=obs_dict,
+        )
+        if not success:
+            self.state.status = SystemStatus.ERROR
+            self.state.error_message = "Failed to start recover_battery_home"
+            return False
+        return True
+
+    def _handle_battery_recovery_result(
+        self,
+        last_skill: Dict[str, Any],
+        skill_status: SkillStatus,
+        skill_status_str: str,
+        skill_status_info: str,
+    ) -> bool:
+        if last_skill.get("name") != "recover_battery_home":
+            return False
+        if self.battery_pending_recovery is None:
+            return False
+        if skill_status not in (SkillStatus.COMPLETED, SkillStatus.FAILED, SkillStatus.TIMEOUT):
+            return False
+
+        last_skill["result"] = skill_status_str
+        last_skill["status_info"] = skill_status_info
+        last_skill["execution_summary"] = "Battery physical recovery step completed."
+
+        pending = self.battery_pending_recovery
+        self.battery_pending_recovery = None
+        if skill_status != SkillStatus.COMPLETED:
+            self.console.log(
+                "error",
+                f"[BatteryFlow] recover_battery_home ended with {skill_status_str}; aborting transition.",
+            )
+            self.state.status = SystemStatus.ERROR
+            self.state.error_message = f"recover_battery_home {skill_status_str}"
+            return True
+
+        if pending["reset_environment"]:
+            if not self._prepare_battery_phase_environment(
+                pending["box_joint_pos"], pending["phase_name"]
+            ):
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = "Failed to prepare battery phase after recovery"
+                return True
+        else:
+            # Preserve the open lid, battery and all contact-resolved scene state.
+            if not self.env_proxy.reset_action_manager_state():
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = (
+                    "Failed to clear action history after battery recovery"
+                )
+                return True
+            self.env_proxy.clear_observation_buffer()
+            self.console.log(
+                "system",
+                f"[BatteryFlow] Preserving current scene for {pending['phase_name']}; no reset.",
+            )
+        self.skill_executor.status = SkillStatus.IDLE
+        self.skill_executor.status_info = ""
+        self.skill_executor._reset_current_skill_state()
+        self.console.log(
+            "system",
+            f"[BatteryFlow] Physical recovery complete; continuing with {pending['next_skill_name']}.",
+        )
+        return True
+
+    def _handle_battery_flow_result(
+        self,
+        last_skill: Dict[str, Any],
+        skill_status: SkillStatus,
+        skill_status_str: str,
+        skill_status_info: str,
+    ) -> bool:
+        """Handle battery open/assemble retry and recovery policy."""
+        if self._handle_battery_recovery_result(
+            last_skill, skill_status, skill_status_str, skill_status_info
+        ):
+            return True
+
+        skill_name = last_skill.get("name")
+        if skill_name not in ("open_battery_box", "assemble_battery"):
+            return False
+        if skill_status not in (SkillStatus.COMPLETED, SkillStatus.FAILED, SkillStatus.TIMEOUT):
+            return False
+        is_required_open_transition = (
+            skill_name == "open_battery_box" and skill_status == SkillStatus.COMPLETED
+        )
+        is_in_place_drop_retry = (
+            skill_name == "assemble_battery"
+            and skill_status == SkillStatus.FAILED
+            and (skill_status_info or "").startswith(
+                "battery_dropped_preserve_scene"
+            )
+        )
+        if (
+            not is_required_open_transition
+            and not is_in_place_drop_retry
+            and not self._is_battery_flow_enabled()
+        ):
+            return False
+
+        last_skill["result"] = skill_status_str
+        last_skill["status_info"] = skill_status_info
+        last_skill["execution_summary"] = (
+            "Battery phase handled by deterministic recovery/retry controller."
+        )
+        skill_index = last_skill["index"]
+
+        if is_in_place_drop_retry:
+            self.battery_drop_retry_count += 1
+            max_drop_retries = int(
+                self.config.get("task", {}).get("battery_drop_max_retries", 0)
+            )
+            self.brain.mark_skill_status(skill_index, SkillStatus.FAILED)
+            self.console.log(
+                "system",
+                "[BatteryFlow] Battery drop detected; preserving the current "
+                "battery pose and UR5 pose for in-place re-grasp "
+                f"#{self.battery_drop_retry_count}.",
+            )
+            if (
+                max_drop_retries > 0
+                and self.battery_drop_retry_count >= max_drop_retries
+            ):
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = "battery drop max retries reached"
+                return True
+            # Only clear controller/action history.  In particular, do not call
+            # reset_simulation(), set_box_joint(), recover_battery_home(), or
+            # write any battery/robot pose; the next assemble_battery instance
+            # starts from the exact post-drop scene.
+            if not self.env_proxy.reset_action_manager_state():
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = (
+                    "Failed to clear action history after battery drop"
+                )
+                return True
+            self.console.log(
+                "system",
+                "[BatteryFlow] Waiting for the dropped battery to become "
+                "stationary while holding the current UR5 joint pose.",
+            )
+            try:
+                stability = self.env_proxy.wait_for_battery_stable()
+            except Exception as exc:
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = (
+                    f"Failed while waiting for dropped battery stability: {exc}"
+                )
+                return True
+            if not stability.get("stable", False):
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = (
+                    "Dropped battery did not become stable before the configured "
+                    f"limit: {stability}"
+                )
+                return True
+            self.console.log(
+                "system",
+                "[BatteryFlow] Battery stability confirmed; restarting "
+                f"assemble_battery from the settled pose. Details: {stability}",
+            )
+            self.env_proxy.clear_observation_buffer()
+            self.skill_executor.status = SkillStatus.IDLE
+            self.skill_executor.status_info = ""
+            self.skill_executor._reset_current_skill_state()
+            return True
+
+        if skill_name == "open_battery_box" and skill_status == SkillStatus.COMPLETED:
+            self.battery_open_retry_count = 0
+            self.brain.mark_skill_status(skill_index, SkillStatus.COMPLETED)
+            self.console.log(
+                "success",
+                "[BatteryFlow] open_battery_box succeeded. Returning UR5 home physically "
+                "while preserving the open-box scene.",
+            )
+            if not self._start_battery_recovery(
+                "assemble_battery",
+                0.0,
+                "assemble_battery",
+                reset_environment_after_recovery=False,
+                required=True,
+            ):
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = "Failed to start physical recovery after opening box"
+                return True
+            return True
+
+        if skill_name == "assemble_battery" and skill_status == SkillStatus.COMPLETED:
+            self.battery_assemble_retry_count = 0
+            self.battery_drop_retry_count = 0
+            self.brain.mark_skill_status(skill_index, SkillStatus.COMPLETED)
+            self.console.log(
+                "success",
+                "[BatteryFlow] assemble_battery succeeded. Resetting to pre-open toolbox scene.",
+            )
+            if not self._prepare_battery_phase_environment(1.57, "open_battery_box ready after success"):
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = "Failed to reset to pre-open battery scene after success"
+                return True
+            self.skill_executor.status = SkillStatus.IDLE
+            self.skill_executor.status_info = ""
+            self.skill_executor._reset_current_skill_state()
+            self.state.status = SystemStatus.IDLE
+            self.brain.interrupt_task("Battery task completed successfully")
+            return True
+
+        if skill_name == "open_battery_box":
+            self.battery_open_retry_count += 1
+            max_retries = int(self.config.get("task", {}).get("battery_open_max_retries", 0))
+            retry_count = self.battery_open_retry_count
+            retry_skill_name = "open_battery_box"
+            retry_box_joint = 1.57
+            retry_phase = "open_battery_box retry"
+        else:
+            self.battery_assemble_retry_count += 1
+            max_retries = int(self.config.get("task", {}).get("battery_assemble_max_retries", 0))
+            retry_count = self.battery_assemble_retry_count
+            retry_skill_name = "assemble_battery"
+            retry_box_joint = 0.0
+            retry_phase = "assemble_battery retry"
+
+        self.brain.mark_skill_status(skill_index, SkillStatus.FAILED)
+        self.console.log(
+            "system",
+            f"[BatteryFlow] {skill_name} {skill_status_str}; recovery+retry #{retry_count}.",
+        )
+        if max_retries > 0 and retry_count >= max_retries:
+            self.console.log(
+                "error",
+                f"[BatteryFlow] {skill_name} reached max retries={max_retries}.",
+            )
+            self.state.status = SystemStatus.ERROR
+            self.state.error_message = f"{skill_name} max retries reached"
+            return True
+        self._start_battery_recovery(retry_skill_name, retry_box_joint, retry_phase)
+        return True
+
     def _start_next_skill(self):
         """
         Gets the next pending skill from the brain's plan and asks the
@@ -669,7 +1000,6 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 # Get current observation for skill initialization
                 obs = self.env_proxy.get_latest_observation()
                 obs_dict = obs.data if obs else {}
-
                 # Initialize skill using skill_executor_client
                 success, obs_dict = self.skill_executor.initialize_skill(
                     skill_name,
@@ -880,6 +1210,13 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                     SkillStatus.TIMEOUT,
                     SkillStatus.INTERRUPTED,
                 ]:
+                    if self._handle_battery_flow_result(
+                        last_skill,
+                        skill_status,
+                        skill_status_str,
+                        skill_status_info,
+                    ):
+                        return
                     # 基础场景测试优先检查：如果是场景对应的技能完成，跳过 summary/replan 直接结束
                     if skill_status == SkillStatus.COMPLETED:
                         if self._check_basic_scene_skill_completed(last_skill):

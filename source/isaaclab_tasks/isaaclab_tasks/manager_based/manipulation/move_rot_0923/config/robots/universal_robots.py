@@ -56,7 +56,7 @@ UR10_CFG = ArticulationCfg(
 
 UR5_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/gripper/ur5_with_robotiq_gripper/ur5_with_gripper_drive_fix.usd",
+        usd_path="/home/yyn/env_assets/Collected_ur5_with_gripper_drive_fix/ur5_with_gripper_drive_fix.usd",
         rigid_props=sim_utils.RigidBodyPropertiesCfg(
             disable_gravity=True,
             max_depenetration_velocity=5.0,

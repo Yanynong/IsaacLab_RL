@@ -6,10 +6,12 @@
 """Spacemouse controller for SE(3) control."""
 
 import hid
+import importlib
 import numpy as np
 import threading
 import time
 from collections.abc import Callable
+from typing import Literal
 from scipy.spatial.transform import Rotation
 
 from ..device_base import DeviceBase
@@ -38,42 +40,72 @@ class Se3SpaceMouse(DeviceBase):
 
     """
 
-    def __init__(self, pos_sensitivity: float = 0.4, rot_sensitivity: float = 0.8):
+    def __init__(
+        self,
+        pos_sensitivity: float = 0.4,
+        rot_sensitivity: float = 0.8,
+        backend: Literal["hidapi", "pyspacemouse"] = "hidapi",
+    ):
         """Initialize the space-mouse layer.
 
         Args:
             pos_sensitivity: Magnitude of input position command scaling. Defaults to 0.4.
             rot_sensitivity: Magnitude of scale input rotation commands scaling. Defaults to 0.8.
+            backend: Device backend. The default keeps the existing hidapi behavior.
         """
-        # store inputs
         self.pos_sensitivity = pos_sensitivity
         self.rot_sensitivity = rot_sensitivity
-        # acquire device interface
-        self._device = hid.device()
-        self._find_device()
-        # read rotations
+        self.backend = backend
         self._read_rotation = False
-
-        # command buffers
         self._close_gripper = False
-        self._delta_pos = np.zeros(3)  # (x, y, z)
-        self._delta_rot = np.zeros(3)  # (roll, pitch, yaw)
-        # dictionary for additional callbacks
+        self._delta_pos = np.zeros(3)
+        self._delta_rot = np.zeros(3)
         self._additional_callbacks = dict()
-        # run a thread for listening to device updates
-        self._thread = threading.Thread(target=self._run_device)
-        self._thread.daemon = True
+        self._stop_event = threading.Event()
+        self._device = None
+        self._pyspacemouse = None
+
+        if backend == "hidapi":
+            self._device = hid.device()
+            self._find_device()
+        elif backend == "pyspacemouse":
+            try:
+                self._pyspacemouse = importlib.import_module("pyspacemouse")
+            except ModuleNotFoundError as exc:
+                raise ModuleNotFoundError(
+                    "The pyspacemouse backend was selected, but pyspacemouse is not installed."
+                ) from exc
+            if not self._pyspacemouse.open():
+                raise OSError("No device found by pyspacemouse. Is the device connected?")
+        else:
+            raise ValueError(f"Unsupported SpaceMouse backend: {backend}.")
+
+        self._thread = threading.Thread(target=self._run_device, daemon=True)
         self._thread.start()
 
     def __del__(self):
-        """Destructor for the class."""
-        self._thread.join()
+        """Stop the listener without blocking indefinitely."""
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        thread = getattr(self, "_thread", None)
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=1.0)
+        device = getattr(self, "_device", None)
+        if device is not None:
+            device.close()
+        pyspacemouse = getattr(self, "_pyspacemouse", None)
+        if pyspacemouse is not None and hasattr(pyspacemouse, "close"):
+            pyspacemouse.close()
 
     def __str__(self) -> str:
         """Returns: A string containing the information of joystick."""
         msg = f"Spacemouse Controller for SE(3): {self.__class__.__name__}\n"
-        msg += f"\tManufacturer: {self._device.get_manufacturer_string()}\n"
-        msg += f"\tProduct: {self._device.get_product_string()}\n"
+        if self.backend == "hidapi":
+            msg += f"\tManufacturer: {self._device.get_manufacturer_string()}\n"
+            msg += f"\tProduct: {self._device.get_product_string()}\n"
+        else:
+            msg += "\tBackend: pyspacemouse\n"
         msg += "\t----------------------------------------------\n"
         msg += "\tRight button: reset command\n"
         msg += "\tLeft button: toggle gripper command (open/close)\n"
@@ -122,6 +154,7 @@ class Se3SpaceMouse(DeviceBase):
                 if (
                     device["product_string"] == "SpaceMouse Compact"
                     or device["product_string"] == "SpaceMouse Wireless"
+                    or device["product_string"] == "SpaceMouse Wireless BT"
                 ):
                     # set found flag
                     found = True
@@ -140,12 +173,18 @@ class Se3SpaceMouse(DeviceBase):
             raise OSError("No device found by SpaceMouse. Is the device connected?")
 
     def _run_device(self):
-        """Listener thread that keeps pulling new messages."""
-        # keep running
-        while True:
+        """Dispatch to exactly one selected device backend."""
+        if self.backend == "hidapi":
+            self._run_hidapi()
+        else:
+            self._run_pyspacemouse()
+
+    def _run_hidapi(self):
+        """Listener loop for the existing hidapi backend."""
+        while not self._stop_event.is_set():
             # read the device data
             data = self._device.read(7)
-            if data is not None:
+            if data:
                 # readings from 6-DoF sensor
                 if data[0] == 1:
                     self._delta_pos[1] = self.pos_sensitivity * convert_buffer(data[1], data[2])
@@ -173,3 +212,32 @@ class Se3SpaceMouse(DeviceBase):
                             self._additional_callbacks["R"]()
                     if data[1] == 3:
                         self._read_rotation = not self._read_rotation
+
+    def _run_pyspacemouse(self):
+        """Listener loop for the optional pyspacemouse backend."""
+        previous_buttons = [0, 0]
+        while not self._stop_event.is_set():
+            state = self._pyspacemouse.read()
+            if state is None:
+                time.sleep(0.01)
+                continue
+
+            self._delta_pos[1] = self.pos_sensitivity * state.x
+            self._delta_pos[0] = -self.pos_sensitivity * state.y
+            self._delta_pos[2] = self.pos_sensitivity * state.z
+            self._delta_rot[0] = self.rot_sensitivity * state.roll
+            self._delta_rot[1] = self.rot_sensitivity * state.pitch
+            self._delta_rot[2] = -self.rot_sensitivity * state.yaw
+
+            buttons = list(state.buttons)
+            buttons.extend([0] * (2 - len(buttons)))
+            if buttons[1] and not previous_buttons[1]:
+                self._close_gripper = not self._close_gripper
+                if "L" in self._additional_callbacks:
+                    self._additional_callbacks["L"]()
+            if buttons[0] and not previous_buttons[0]:
+                self.reset()
+                if "R" in self._additional_callbacks:
+                    self._additional_callbacks["R"]()
+            previous_buttons = buttons[:2]
+            time.sleep(0.01)

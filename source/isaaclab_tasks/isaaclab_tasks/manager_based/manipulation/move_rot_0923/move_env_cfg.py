@@ -39,7 +39,7 @@ class RoomSetSceneCfg(InteractiveSceneCfg):
         prim_path="/World/ROOM_set",
         init_state=AssetBaseCfg.InitialStateCfg(pos=[0, 0, 0], rot=[0, 0, 0, 0]),
         spawn=UsdFileCfg(
-            usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/Collected_ROOM_set/ROOM_set.no.ur5.box.desk_clean_version.usd"
+            usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/Collected_ROOM_set/ROOM_set.no.ur5.box.desk_clean_version.usd"
         ),
     )
 

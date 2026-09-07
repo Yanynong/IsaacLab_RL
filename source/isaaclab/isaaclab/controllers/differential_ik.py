@@ -68,10 +68,35 @@ class DifferentialIKController:
         self.ee_quat_des = torch.zeros(self.num_envs, 4, device=self._device)
         # -- input command
         self._command = torch.zeros(self.num_envs, self.action_dim, device=self._device)
+        self._gravity_compensation_enabled = cfg.gravity_compensation
+        self._gravity_compensation_effort = torch.empty(self.num_envs, 0, device=self._device)
+        self._pinocchio = None
+        self._pinocchio_model = None
+        self._pinocchio_data = None
+        self._data_recorder = None
+        self._recording_saved = False
+        if cfg.recording_enabled:
+            from isaaclab.recorder import IKDataRecorder
+
+            self._data_recorder = IKDataRecorder(
+                save_dir=cfg.recording_dir,
+                dt=cfg.recording_dt,
+                enabled=True,
+            )
 
     """
     Properties.
     """
+
+    @property
+    def gravity_compensation_enabled(self) -> bool:
+        """Whether gravity effort feed-forward is currently enabled."""
+        return self._gravity_compensation_enabled
+
+    @property
+    def gravity_compensation_effort(self) -> torch.Tensor:
+        """Latest joint-effort feed-forward computed by the gravity model."""
+        return self._gravity_compensation_effort
 
     @property
     def action_dim(self) -> int:
@@ -93,7 +118,17 @@ class DifferentialIKController:
         Args:
             env_ids: The environment indices to reset. If None, then all environments are reset.
         """
-        pass
+        if self._gravity_compensation_effort.shape[-1] > 0:
+            if env_ids is None:
+                self._gravity_compensation_effort.zero_()
+            else:
+                self._gravity_compensation_effort[env_ids] = 0.0
+
+    def set_gravity_compensation(self, enabled: bool) -> None:
+        """Enable or disable gravity effort feed-forward at runtime."""
+        self._gravity_compensation_enabled = enabled
+        if not enabled and self._gravity_compensation_effort.shape[-1] > 0:
+            self._gravity_compensation_effort.zero_()
 
     def set_command(
         self,
@@ -175,10 +210,9 @@ class DifferentialIKController:
         """
         # compute the delta in joint-space
         if "position" in self.cfg.command_type:
-            position_error = self.ee_pos_des - ee_pos
-            jacobian_pos = jacobian[:, 0:3]
+            pose_error = self.ee_pos_des - ee_pos
             delta_joint_pos = self._compute_delta_joint_pos(
-                delta_pose=position_error, jacobian=jacobian_pos
+                delta_pose=pose_error, jacobian=jacobian[:, 0:3]
             )
         else:
             position_error, axis_angle_error = compute_pose_error(
@@ -189,11 +223,70 @@ class DifferentialIKController:
                 rot_error_type="axis_angle",
             )
             pose_error = torch.cat((position_error, axis_angle_error), dim=1)
-            delta_joint_pos = self._compute_delta_joint_pos(
-                delta_pose=pose_error, jacobian=jacobian
+            delta_joint_pos = self._compute_delta_joint_pos(delta_pose=pose_error, jacobian=jacobian)
+
+        if self._gravity_compensation_enabled:
+            self._gravity_compensation_effort = (
+                self.cfg.gravity_gain * self._compute_gravity_compensation_effort(joint_pos, jacobian)
             )
-        # return the desired joint positions
+        else:
+            self._gravity_compensation_effort = torch.zeros_like(joint_pos)
+
+        if self._data_recorder is not None:
+            self._data_recorder.record(
+                pose_error,
+                delta_joint_pos,
+                joint_pos,
+                ee_pos,
+                ee_quat,
+                self.ee_pos_des,
+                self.ee_quat_des,
+            )
+            save_after = self.cfg.recording_auto_save_after
+            if save_after is not None and not self._recording_saved and self._data_recorder.time_counter >= save_after:
+                self._data_recorder.save_data()
+                self._recording_saved = True
+
         return joint_pos + delta_joint_pos
+
+    def _compute_gravity_compensation_effort(
+        self, joint_pos: torch.Tensor, jacobian: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute joint effort feed-forward for the configured payload."""
+        if self.cfg.gravity_method == "approximate":
+            gravity_force = joint_pos.new_tensor(self.cfg.gravity_direction) * self.cfg.load_mass
+            gravity_wrench = joint_pos.new_zeros(joint_pos.shape[0], 6)
+            gravity_wrench[:, :3] = gravity_force
+            return torch.bmm(jacobian.transpose(1, 2), gravity_wrench.unsqueeze(-1)).squeeze(-1)
+
+        pinocchio, model, data = self._get_pinocchio_model()
+        efforts = torch.zeros_like(joint_pos)
+        for env_index in range(joint_pos.shape[0]):
+            position = joint_pos[env_index].detach().cpu().numpy()
+            effort = pinocchio.computeGeneralizedGravity(model, data, position)
+            effort_tensor = torch.as_tensor(effort, device=self._device, dtype=joint_pos.dtype)
+            if effort_tensor.numel() != joint_pos.shape[1]:
+                raise ValueError(
+                    "Pinocchio gravity effort size does not match the controlled joint count: "
+                    f"{effort_tensor.numel()} != {joint_pos.shape[1]}."
+                )
+            efforts[env_index] = effort_tensor
+        return efforts
+
+    def _get_pinocchio_model(self):
+        if self._pinocchio_model is None:
+            if self.cfg.pinocchio_model_path is None:
+                raise ValueError("pinocchio_model_path is required for Pinocchio gravity compensation.")
+            try:
+                import pinocchio
+            except ModuleNotFoundError as exc:
+                raise ModuleNotFoundError(
+                    "Pinocchio gravity compensation was selected, but pinocchio is not installed."
+                ) from exc
+            self._pinocchio = pinocchio
+            self._pinocchio_model = pinocchio.buildModelFromUrdf(self.cfg.pinocchio_model_path)
+            self._pinocchio_data = self._pinocchio_model.createData()
+        return self._pinocchio, self._pinocchio_model, self._pinocchio_data
 
     """
     Helper functions.
@@ -210,37 +303,27 @@ class DifferentialIKController:
 
         Args:
             delta_pose: The desired delta pose in shape (N, 3) or (N, 6).
-            dssd'
             jacobian: The geometric jacobian matrix in shape (N, 3, num_joints) or (N, 6, num_joints).
 
         Returns:
-            The desired delta in joint space. Shape is (N, num-jointsß).
+            The desired delta in joint space. Shape is (N, num_joints).
         """
-        R_world_to_base = torch.tensor(
-            [
-                [0, -1, 0],  # 世界X → 基Y
-                [1, 0, 0],  # 世界Y → 基-X
-                [0, 0, 1],  # 世界Z → 基Z
-                # [1, 0, 0],  # 世界X → 基Y
-                # [0, 1, 0],  # 世界Y → 基-X
-                # [0, 0, 1],  # 世界Z → 基Z
-            ],
-            device=delta_pose.device,
-            dtype=delta_pose.dtype,
-        )
-
-        # 将delta_pose从世界坐标系转换到基坐标系
-        if delta_pose.shape[-1] == 3:  # 仅位置控制
-            delta_pose_base = (
-                delta_pose @ R_world_to_base.T
-            )  # 等价于 R_world_to_base @ delta_pose.T
-        elif delta_pose.shape[-1] == 6:  # 位置+姿态控制
-            delta_pos_base = delta_pose[:, :3] @ R_world_to_base.T
-            delta_rot_base = delta_pose[:, 3:]  # 姿态部分假设为旋转向量，需同样旋转
-            delta_rot_base = delta_rot_base @ R_world_to_base.T
-            delta_pose_base = torch.cat([delta_pos_base, delta_rot_base], dim=-1)
-        else:
+        if delta_pose.shape[-1] not in (3, 6):
             raise ValueError(f"Invalid delta_pose shape: {delta_pose.shape}")
+
+        delta_pose_base = delta_pose
+        if self.cfg.ik_method == "dls" and self.cfg.dls_world_to_base_rotation is not None:
+            rotation = torch.as_tensor(
+                self.cfg.dls_world_to_base_rotation,
+                device=delta_pose.device,
+                dtype=delta_pose.dtype,
+            )
+            delta_position_base = delta_pose[:, :3] @ rotation.T
+            if delta_pose.shape[-1] == 6:
+                delta_rotation_base = delta_pose[:, 3:] @ rotation.T
+                delta_pose_base = torch.cat((delta_position_base, delta_rotation_base), dim=-1)
+            else:
+                delta_pose_base = delta_position_base
 
         if self.cfg.ik_params is None:
             raise RuntimeError(
@@ -278,19 +361,20 @@ class DifferentialIKController:
             delta_joint_pos = k_val * jacobian_T @ delta_pose.unsqueeze(-1)
             delta_joint_pos = delta_joint_pos.squeeze(-1)
         elif self.cfg.ik_method == "dls":  # damped least squares
-            # parameters
             lambda_val = self.cfg.ik_params["lambda_val"]
-            # computation
             jacobian_T = torch.transpose(jacobian, dim0=1, dim1=2)
             lambda_matrix = (lambda_val**2) * torch.eye(
-                n=jacobian.shape[1], device=self._device
+                n=jacobian.shape[1],
+                device=jacobian.device,
+                dtype=jacobian.dtype,
             )
-            delta_joint_pos = (
-                jacobian_T
-                @ torch.inverse(jacobian @ jacobian_T + lambda_matrix)
-                @ delta_pose_base.unsqueeze(-1)
-            )
-            delta_joint_pos = delta_joint_pos.squeeze(-1)
+            damped_system = jacobian @ jacobian_T + lambda_matrix
+            right_hand_side = delta_pose_base.unsqueeze(-1)
+            try:
+                solution = torch.linalg.solve(damped_system, right_hand_side)
+            except RuntimeError:
+                solution = torch.linalg.pinv(damped_system) @ right_hand_side
+            delta_joint_pos = (jacobian_T @ solution).squeeze(-1)
         else:
             raise ValueError(
                 f"Unsupported inverse-kinematics method: {self.cfg.ik_method}"

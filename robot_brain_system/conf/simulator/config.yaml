@@ -3,7 +3,7 @@ defaults:
   - _self_
 
 # task env config
-task: "Isaac-Move-Box-UR5-IK-Rel-rot-0923" #"Isaac-Move-Box-UR5-IK-Rel-rot-0923"
+task: "Isaac-Move-Battery-UR5-IK-Rel"
 num_envs: 1
 disable_fabric: false
 # env_config_file: configs/ur5_lunar_base.yaml

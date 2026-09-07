@@ -355,7 +355,7 @@ class IsaacSimulator:
             self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 
             # Try to connect with retries
-            max_retries = 600  # 600 seconds timeout for Isaac Lab startup
+            max_retries = 1600  # 600 seconds timeout for Isaac Lab startup
             for i in range(max_retries):
                 # Check if process is still alive
                 if self.process.poll() is not None:
@@ -420,7 +420,7 @@ class IsaacSimulator:
             )
 
             # Wait for initialization signal from server
-            self.socket.settimeout(480)  # Long timeout for Isaac Lab init
+            self.socket.settimeout(1480)  # Long timeout for Isaac Lab init
             response = self._receive_message()
 
             if response.get("status") == "ready":

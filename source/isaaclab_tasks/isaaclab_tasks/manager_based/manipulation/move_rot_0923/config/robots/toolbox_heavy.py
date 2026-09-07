@@ -23,7 +23,7 @@ from isaaclab.assets.articulation import ArticulationCfg
 
 HEAVY_TOOLBOX_CFG = ArticulationCfg(
     spawn=sim_utils.UsdFileCfg(
-        usd_path="/data/shared_folder/IssacAsserts/Projects/Box/Collected_red_toolbox/red_toolbox.usd",  # "/data/shared_folder/IssacAsserts/Projects/Box/Collected_red_toolbox/red_toolbox.usd",
+        usd_path="/home/yyn/env_assets/Collected_red_toolbox/red_toolbox.usd",
         scale=(1.2, 1.2, 1.2),
         activate_contact_sensors=True,
         rigid_props=sim_utils.RigidBodyPropertiesCfg(

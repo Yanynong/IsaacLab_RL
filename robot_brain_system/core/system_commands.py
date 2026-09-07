@@ -164,6 +164,9 @@ class CommandsMixin:
    /reset              - 完整重置系统
    /reset_box [mode]   - 重置箱子位置 (normal/far)
    /reset_spanner      - 重置扳手位置
+   /drop_battery [dz] [vz]
+                       - assemble_battery 抬升阶段人为制造电池掉落
+                         dz 默认 0.12m，vz 默认 -0.50m/s
 
  其他：
    /help               - 显示此帮助
@@ -206,6 +209,39 @@ class CommandsMixin:
                 )
             except Exception as e:
                 self.console.log("error", f"/reset_spanner failed: {e}")
+        elif cmd == "drop_battery":
+            current_skill = getattr(
+                self.skill_executor, "current_skill_name", None
+            )
+            if (
+                not self.skill_executor.is_running()
+                or current_skill != "assemble_battery"
+            ):
+                self.console.log(
+                    "error",
+                    "/drop_battery is only available while assemble_battery is running.",
+                )
+                return
+            try:
+                z_offset = float(args[0]) if len(args) >= 1 else None
+                downward_velocity = float(args[1]) if len(args) >= 2 else None
+                response = self.env_proxy.inject_battery_drop(
+                    z_offset=z_offset,
+                    downward_velocity=downward_velocity,
+                )
+                self.console.log(
+                    "system",
+                    "Artificial battery drop injected. The drop detector will "
+                    "stop the current action chunk and retry assemble_battery "
+                    "without resetting the robot or battery pose. "
+                    f"Details: {response}",
+                )
+            except (TypeError, ValueError):
+                self.console.log(
+                    "error", "Usage: /drop_battery [z_offset_m] [downward_velocity_mps]"
+                )
+            except Exception as e:
+                self.console.log("error", f"/drop_battery failed: {e}")
         elif cmd == "reset":
             try:
                 self.reset()

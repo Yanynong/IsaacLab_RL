@@ -213,7 +213,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[1.4, -2.5, 0.0], rot=[0.70711, 0.70711, 0, 0]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0409/spanner.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0409/spanner.usd",
                 scale=(1.1, 1.6, 1.3),
                 rigid_props=spanner_properties,
             ),
@@ -225,7 +225,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[0.73461, -2.82622, 1.82532], rot=[0, 0, 0, 1]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/Desk.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/Desk.usd",
                 scale=(1, 1, 1),
                 rigid_props=desk_properties,
             ),
@@ -237,7 +237,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[0.04, 0.08, 0], rot=[1, 0, 0, 0]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/plane_1.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/plane_1.usd",
                 scale=(1, 1, 1),
                 rigid_props=plane_properties,
             ),
@@ -249,7 +249,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[0.04, 0.08, 0], rot=[1, 0, 0, 0]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/plane_2.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/plane_2.usd",
                 scale=(1, 1, 1),
                 rigid_props=plane_properties,
             ),
@@ -261,7 +261,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[0.04, 0.08, 0], rot=[1, 0, 0, 0]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/plane_3.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/plane_3.usd",
                 scale=(1, 1, 1),
                 rigid_props=plane_properties,
             ),
@@ -273,7 +273,7 @@ class UR5BoxMoveEnvCfg(MoveEnvCfg):
                 pos=[0.04, 0.08, 0], rot=[1, 0, 0, 0]
             ),
             spawn=UsdFileCfg(
-                usd_path="/data/shared_folder/IssacAsserts/Projects/Collected_ROOM_set_fix_0403/plane_4.usd",
+                usd_path="/home/yyn/env_assets/Collected_ROOM_set_fix_0403/plane_4.usd",
                 scale=(1, 1, 1),
                 rigid_props=plane_properties,
             ),

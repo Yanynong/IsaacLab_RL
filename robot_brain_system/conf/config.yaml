@@ -8,7 +8,28 @@ defaults:
 # 任务执行配置
 task:
   auto_start: false  # 启动后是否自动执行任务 (true: 自动执行，false: 等待用户命令)
-  default_instruction: "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"
+  run_count: 10  # auto_start=true 时自动统计的完整流程运行次数
+  battery_open_retry: true  # 开箱失败/超时后先恢复机械臂，再重置阶段环境并重试
+  battery_recovery_enabled: true
+  battery_recovery_max_joint_velocity: 0.5  # rad/s，六轴回位速度上限
+  battery_recovery_min_trajectory_duration: 2.0  # s，五次轨迹最短时间
+  battery_recovery_position_tolerance: 0.05  # rad
+  battery_recovery_velocity_tolerance: 0.08  # rad/s
+  battery_recovery_settle_steps: 8
+  battery_recovery_settle_max_steps: 180
+  battery_recovery_gripper_min_steps: 20
+  battery_recovery_gripper_stable_steps: 5
+  battery_recovery_gripper_max_steps: 60
+  battery_recovery_gripper_driver_tolerance: 0.12  # rad
+  battery_recovery_diagnostics_interval: 10
+  # 旧参数仍由 RecoverBatteryHome 接受，供外部旧调用方兼容；本流程优先使用上面的新参数。
+  battery_recovery_steps: 60
+  battery_recovery_hold_steps: 5
+  battery_recovery_max_hold_steps: 180
+  battery_open_max_retries: 0  # 0 表示不限次数；>0 时达到次数后进入 ERROR
+  battery_assemble_max_retries: 0  # 0 表示不限次数；>0 时达到次数后进入 ERROR
+  battery_drop_max_retries: 0  # 电池掉落后的原地重抓次数；0 表示不限次数
+  default_instruction: "请打开工具箱，抓取里面的电池并放到目标位置。"
   test_mode: "full_task"  # 测试场景模式: full_task, move_box, open_box, grasp_spanner, long_sequence
 
 # 测试场景配置
@@ -61,7 +82,7 @@ test_scenes:
     open_box: "按下黄色按钮打开红色工具箱"
     grasp_spanner: "从红色工具箱中取出扳手"
     long_sequence: "将桌面的红色工具箱摆放至按钮正对机械臂的位置，然后按下黄色按钮打开工具箱，从工具箱中取出扳手"
-    full_task: "请将桌面的红色工具箱旋转至按钮朝向机械臂，然后按下黄色按钮打开工具箱，从工具箱中取出黄色扳手并递到手掌上。"
+    full_task: "请打开工具箱，抓取里面的电池并放到目标位置。"
 
 monitoring:
   log_level: "INFO"
@@ -80,11 +101,31 @@ skills:
     base_url: "http://127.0.0.1:8000/v1"
   open_box:
     success_item: "box_open"
+  open_battery_box:
+    success_item: "battery_box_open"
+  assemble_battery:
+    success_item: "battery_stacked"
+    drop_detection:
+      enabled: true
+      grasp_distance_threshold: 0.20  # m，电池靠近末端且夹爪闭合后视为抓持候选
+      release_distance_threshold: 0.24  # m，抓持后电池与末端分离超过该距离
+      lift_height_threshold: 0.04  # m，相对本次技能起点抬升后启用掉落检测
+      fall_distance_threshold: 0.05  # m，相对抓持后的最高点下降量
+      consecutive_steps: 2
+      gripper_closed_threshold: 0.10  # rad，finger_joint_* 驱动关节闭合阈值
+      manual_drop_z_offset: 0.12  # m，/drop_battery 人为掉落的向下位移
+      manual_drop_down_velocity: -0.50  # m/s
+      stable_linear_velocity_threshold: 0.03  # m/s
+      stable_angular_velocity_threshold: 0.20  # rad/s
+      stable_position_delta_threshold: 0.002  # m，每个控制周期的最大位移
+      stable_consecutive_steps: 8  # 连续满足稳定条件后才重新抓取
+      stable_max_control_steps: 180  # 超出后进入 ERROR，保持现场且不启动抓取
   grasp_spanner:
     success_item: "leave_spanner"
   move_box_to_suitable_position:
     success_item: "lift_eef"
   alicecontrol:
+    enabled: false
     initial_root_state: [-1.8, -2.5, 2.8, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0]
     operation_state: [0.4067, -3.2, 2.7, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0]
     play_state: [-1.8, 0.95, 2.8, 0.5, 0.5, 0.5, 0.5, 0, 0, 0, 0, 0, 0]
@@ -160,6 +201,19 @@ skills:
       "RevoluteJoint_LeftHandPinky3": 68
   pressbutton:
     port: 2000
+  openbatterybox:
+    port: 2000
+    ctrl_freq: 30.0
+    replan_interval: 15
+    max_requests: 60
+  assemblebattery:
+    port: 2000
+    ctrl_freq: 30.0
+    replan_interval: 15
+    max_requests: 55
+  recoverbatteryhome:
+    steps: 60
+    hold_steps: 5
   graspspanner:
     port: 2000
   liftandmoveBox:

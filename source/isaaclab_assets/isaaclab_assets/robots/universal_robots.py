@@ -53,3 +53,64 @@ UR10_CFG = ArticulationCfg(
     },
 )
 """Configuration of UR-10 arm using implicit actuator models."""
+
+UR5_CFG = ArticulationCfg(
+    spawn=sim_utils.UsdFileCfg(
+        usd_path="/home/yyn/env_assets/Collected_ur5_with_gripper_drive_fix/ur5_with_gripper_drive_fix.usd",
+        rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            disable_gravity=True,
+            max_depenetration_velocity=5.0,
+        ),
+        activate_contact_sensors=False,
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        pos=(1.24, -3.900, 2.830),
+        rot=(1, 0, 0, 0),
+        joint_pos={
+            "shoulder_pan_joint": np.deg2rad(90.0).item(),
+            "shoulder_lift_joint": np.deg2rad(-106.0).item(),
+            "elbow_joint": np.deg2rad(40.0).item(),
+            "wrist_1_joint": np.deg2rad(-60.0).item(),
+            "wrist_2_joint": np.deg2rad(-90.0).item(),
+            "wrist_3_joint": np.deg2rad(90.0).item(),
+            "finger_joint_.*": np.deg2rad(0.0).item(),
+            "left_inner_finger_joint": np.deg2rad(-45.0).item(),
+            "right_inner_finger_joint": np.deg2rad(-45.0).item(),
+        },
+    ),
+    actuators={
+        "shoulder_elbow": ImplicitActuatorCfg(
+            joint_names_expr=["shoulder.*", "elbow.*"],
+            stiffness=1008,
+            # damping=20,
+            damping=100,
+        ),
+        "wrist": ImplicitActuatorCfg(
+            joint_names_expr=["wrist.*"],
+            stiffness=380,
+            # damping=10,
+            damping=40,
+        ),
+        "finger_joint": ImplicitActuatorCfg(
+            joint_names_expr=["finger_joint.*"],
+            stiffness=0.45,
+            damping=0.0002 * 1000,
+        ),
+        "inner_finger_joint": ImplicitActuatorCfg(
+            joint_names_expr=["left_inner_finger_joint", "right_inner_finger_joint"],
+            stiffness=0.02,
+            damping=0.00001 * 100,
+        ),
+        "passive_gripper": ImplicitActuatorCfg(
+            joint_names_expr=[
+                "right_outer_finger_joint",
+                "left_outer_finger_joint",
+                "right_inner_finger_knuckle_joint",
+                "left_inner_finger_knuckle_joint",
+            ],
+            stiffness=0,
+            damping=0,
+        ),
+    },
+)
+"""Configuration of UR-5 arm using implicit actuator models."""

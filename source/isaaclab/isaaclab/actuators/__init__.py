@@ -29,9 +29,17 @@ from .actuator_cfg import (
     ActuatorNetMLPCfg,
     DCMotorCfg,
     DelayedPDActuatorCfg,
+    GravityCompensationPDActuatorCfg,
     IdealPDActuatorCfg,
     ImplicitActuatorCfg,
     RemotizedPDActuatorCfg,
 )
 from .actuator_net import ActuatorNetLSTM, ActuatorNetMLP
-from .actuator_pd import DCMotor, DelayedPDActuator, IdealPDActuator, ImplicitActuator, RemotizedPDActuator
+from .actuator_pd import (
+    DCMotor,
+    DelayedPDActuator,
+    GravityCompensationPDActuator,
+    IdealPDActuator,
+    ImplicitActuator,
+    RemotizedPDActuator,
+)

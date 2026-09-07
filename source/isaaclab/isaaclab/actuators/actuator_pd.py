@@ -9,6 +9,8 @@ import torch
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import omni.log
+
 from isaaclab.utils import DelayBuffer, LinearInterpolation
 from isaaclab.utils.types import ArticulationActions
 
@@ -17,6 +19,7 @@ from .actuator_base import ActuatorBase
 if TYPE_CHECKING:
     from .actuator_cfg import (
         DCMotorCfg,
+        GravityCompensationPDActuatorCfg,
         DelayedPDActuatorCfg,
         IdealPDActuatorCfg,
         ImplicitActuatorCfg,
@@ -37,10 +40,10 @@ class ImplicitActuator(ActuatorBase):
     generally more accurate than the explicit PD control law used in :class:`IdealPDActuator` when the simulation
     time-step is large.
 
-    .. note::
-
-        The articulation class sets the stiffness and damping parameters from the configuration into the simulation.
-        Thus, the parameters are not used in this class.
+    The articulation class sets the stiffness and damping parameters from the implicit actuator configuration
+    into the simulation. Thus, the class does not perform its own computations on the joint action that
+    needs to be applied to the simulation. However, it computes the approximate torques for the actuated joint
+    since PhysX does not expose this quantity explicitly.
 
     .. caution::
 
@@ -50,6 +53,67 @@ class ImplicitActuator(ActuatorBase):
 
     cfg: ImplicitActuatorCfg
     """The configuration for the actuator model."""
+
+    def __init__(self, cfg: ImplicitActuatorCfg, *args, **kwargs):
+        # effort limits
+        if cfg.effort_limit_sim is None and cfg.effort_limit is not None:
+            # throw a warning that we have a replacement for the deprecated parameter
+            omni.log.warn(
+                "The <ImplicitActuatorCfg> object has a value for 'effort_limit'."
+                " This parameter will be removed in the future."
+                " To set the effort limit, please use 'effort_limit_sim' instead."
+            )
+            cfg.effort_limit_sim = cfg.effort_limit
+        elif cfg.effort_limit_sim is not None and cfg.effort_limit is None:
+            # TODO: Eventually we want to get rid of 'effort_limit' for implicit actuators.
+            #   We should do this once all parameters have an "_sim" suffix.
+            cfg.effort_limit = cfg.effort_limit_sim
+        elif cfg.effort_limit_sim is not None and cfg.effort_limit is not None:
+            if cfg.effort_limit_sim != cfg.effort_limit:
+                raise ValueError(
+                    "The <ImplicitActuatorCfg> object has set both 'effort_limit_sim' and 'effort_limit'"
+                    f" and they have different values {cfg.effort_limit_sim} != {cfg.effort_limit}."
+                    " Please only set 'effort_limit_sim' for implicit actuators."
+                )
+
+        # velocity limits
+        if cfg.velocity_limit_sim is None and cfg.velocity_limit is not None:
+            # throw a warning that previously this was not set
+            # it leads to different simulation behavior so we want to remain backwards compatible
+            omni.log.warn(
+                "The <ImplicitActuatorCfg> object has a value for 'velocity_limit'."
+                " Previously, although this value was specified, it was not getting used by implicit"
+                " actuators. Since this parameter affects the simulation behavior, we continue to not"
+                " use it. This parameter will be removed in the future."
+                " To set the velocity limit, please use 'velocity_limit_sim' instead."
+            )
+            cfg.velocity_limit = None
+        elif cfg.velocity_limit_sim is not None and cfg.velocity_limit is None:
+            # TODO: Eventually we want to get rid of 'velocity_limit' for implicit actuators.
+            #   We should do this once all parameters have an "_sim" suffix.
+            cfg.velocity_limit = cfg.velocity_limit_sim
+        elif cfg.velocity_limit_sim is not None and cfg.velocity_limit is not None:
+            if cfg.velocity_limit_sim != cfg.velocity_limit:
+                raise ValueError(
+                    "The <ImplicitActuatorCfg> object has set both 'velocity_limit_sim' and 'velocity_limit'"
+                    f" and they have different values {cfg.velocity_limit_sim} != {cfg.velocity_limit}."
+                    " Please only set 'velocity_limit_sim' for implicit actuators."
+                )
+
+        # set implicit actuator model flag
+        ImplicitActuator.is_implicit_model = True
+        # call the base class
+        super().__init__(cfg, *args, **kwargs)
+
+        self._effort_recorder = None
+        if cfg.effort_recording_enabled:
+            from isaaclab.recorder import EffortRecorder
+
+            self._effort_recorder = EffortRecorder(
+                save_dir=cfg.effort_recording_dir,
+                dt=cfg.effort_recording_dt,
+                enabled=True,
+            )
 
     """
     Operations.
@@ -84,6 +148,13 @@ class ImplicitActuator(ActuatorBase):
         self.computed_effort = self.stiffness * error_pos + self.damping * error_vel + control_action.joint_efforts
         # clip the torques based on the motor limits
         self.applied_effort = self._clip_effort(self.computed_effort)
+        if self._effort_recorder is not None:
+            self._effort_recorder.record(
+                self.computed_effort,
+                self.applied_effort,
+                self.stiffness,
+                self.damping,
+            )
         return control_action
 
 
@@ -143,6 +214,57 @@ class IdealPDActuator(ActuatorBase):
         control_action.joint_positions = None
         control_action.joint_velocities = None
         return control_action
+
+
+class GravityCompensationPDActuator(IdealPDActuator):
+    """Ideal PD actuator with configurable gravity torque feed-forward."""
+
+    cfg: GravityCompensationPDActuatorCfg
+
+    def __init__(self, cfg: GravityCompensationPDActuatorCfg, *args, **kwargs):
+        super().__init__(cfg, *args, **kwargs)
+        coefficients = torch.zeros(self.num_joints, device=self._device)
+        configured = torch.as_tensor(
+            cfg.gravity_compensation_coefficients,
+            dtype=coefficients.dtype,
+            device=self._device,
+        )
+        if configured.numel() > self.num_joints:
+            raise ValueError(
+                "gravity_compensation_coefficients cannot contain more entries than the actuator has joints."
+            )
+        if configured.numel() > 0:
+            coefficients[: configured.numel()] = configured
+        self._gravity_compensation_coefficients = coefficients
+
+    def compute(
+        self, control_action: ArticulationActions, joint_pos: torch.Tensor, joint_vel: torch.Tensor
+    ) -> ArticulationActions:
+        error_pos = control_action.joint_positions - joint_pos
+        error_vel = control_action.joint_velocities - joint_vel
+        gravity_effort = self._compute_gravity_effort(joint_pos)
+        self.computed_effort = (
+            self.stiffness * error_pos
+            + self.damping * error_vel
+            + control_action.joint_efforts
+            + gravity_effort
+        )
+        self.applied_effort = self._clip_effort(self.computed_effort)
+        control_action.joint_efforts = self.applied_effort
+        control_action.joint_positions = None
+        control_action.joint_velocities = None
+        return control_action
+
+    def _compute_gravity_effort(self, joint_pos: torch.Tensor) -> torch.Tensor:
+        gravity_effort = torch.zeros_like(joint_pos)
+        if joint_pos.shape[-1] > 1:
+            cumulative_angles = torch.cumsum(joint_pos[:, 1:], dim=-1)
+            gravity_effort[:, 1:] = (
+                self.cfg.gravity_gain
+                * self._gravity_compensation_coefficients[1:]
+                * torch.sin(cumulative_angles)
+            )
+        return gravity_effort
 
 
 class DCMotor(IdealPDActuator):

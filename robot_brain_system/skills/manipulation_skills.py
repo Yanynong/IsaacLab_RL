@@ -130,6 +130,567 @@ class GO1Client:
             return None
 
 
+
+class _BatteryVLAPolicySkill(BaseSkill):
+    """Shared GO1/VLA policy wrapper for the battery toolbox task."""
+
+    instruction: str = ""
+    log_name: str = "BatteryVLAPolicy"
+    default_max_requests: int = 80
+
+    def __init__(self, policy_device: str = "cuda", **running_params):
+        super().__init__()
+        self.policy_device = policy_device
+        self.running_params = running_params
+        self.action_client = GO1Client(
+            host=self.cfg.get("host", "localhost"),
+            port=self.cfg.get("port", 2000),
+        )
+        self.ctrl_freq = float(self.cfg.get("ctrl_freq", 30.0))
+        self.max_requests = int(self.cfg.get("max_requests", self.default_max_requests))
+        self.replan_interval = int(self.cfg.get("replan_interval", 15))
+        self.num_requests = 0
+        self.camera_keys = {
+            "camera_top": "top",
+            "camera_side": "right",
+            "camera_wrist": "left",
+        }
+        self.state_key = "joint_pos"
+        global_console.log(
+            "skill",
+            f"[Skill: {self.log_name}] Initialized with instruction={self.instruction}, "
+            f"ctrl_freq={self.ctrl_freq}, max_requests={self.max_requests}, "
+            f"replan_interval={self.replan_interval}",
+        )
+
+    def initialize(self, *args, **kwargs):
+        super().initialize(*args, **kwargs)
+        self.num_requests = 0
+        return None
+
+    @staticmethod
+    def _to_numpy(value):
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().numpy()
+        return np.asarray(value)
+
+    def _build_payload(self, obs_dict: dict) -> Dict[str, Any]:
+        policy_obs_key = "policy"
+        if policy_obs_key not in obs_dict:
+            raise ValueError(
+                f"Expected key '{policy_obs_key}' not found in obs_dict: {obs_dict.keys()}"
+            )
+
+        policy_input_source = obs_dict[policy_obs_key]
+        payload: Dict[str, Any] = {}
+        missing_cameras = []
+        for obs_key, server_key in self.camera_keys.items():
+            if obs_key not in policy_input_source:
+                missing_cameras.append(obs_key)
+                continue
+            payload[server_key] = self._to_numpy(policy_input_source[obs_key]).squeeze()
+        if missing_cameras:
+            raise ValueError(f"Missing camera observations for {self.log_name}: {missing_cameras}")
+        if self.state_key not in policy_input_source:
+            raise ValueError(f"Missing state observation '{self.state_key}' for {self.log_name}")
+
+        state_np = self._to_numpy(policy_input_source[self.state_key]).reshape(1, -1)
+        payload["state"] = state_np
+        payload["ctrl_freqs"] = np.array([self.ctrl_freq], dtype=np.float32)
+        payload["instruction"] = self.instruction
+        return payload
+
+    def select_action(self, obs_dict: dict) -> Action:
+        if self.num_requests >= self.max_requests:
+            global_console.log(
+                "skill",
+                f"[Skill: {self.log_name}] Maximum VLA requests reached, stopping skill execution.",
+            )
+            return Action([], metadata={"info": "timeout", "reason": "max_requests_reached"})
+
+        payload = self._build_payload(obs_dict)
+        action_np = self.action_client.predict_action(payload)
+        if not isinstance(action_np, np.ndarray):
+            raise ValueError(f"Expected numpy array from GO1 policy, got {type(action_np)}")
+
+        action_tensor = torch.from_numpy(action_np.copy()).to(dtype=torch.float32)
+        if action_tensor.ndim == 2:
+            action_tensor = action_tensor.unsqueeze(0)
+        elif action_tensor.ndim != 3:
+            raise ValueError(f"Unsupported GO1 action shape {tuple(action_tensor.shape)}")
+
+        # Match play_go1.py: GO1 predicts a 30-step chunk, but the client only
+        # executes replan_interval steps before requesting a fresh prediction.
+        # This keeps the policy closed-loop around contact-rich actions.
+        if self.replan_interval > 0:
+            action_tensor = action_tensor[:, : self.replan_interval, :]
+
+        self.num_requests += 1
+        return Action(
+            action_tensor,
+            metadata={"info": "success", "reason": f"{self.log_name}_policy_action"},
+        )
+
+
+@skill_register(
+    name="recover_battery_home",
+    skill_type=SkillType.POLICY,
+    execution_mode=ExecutionMode.STEPACTION,
+    timeout=60.0,
+    enable_monitoring=False,
+    criterion={
+        "successed": "The UR5 arm has physically returned home and the active gripper is open.",
+        "progress": "The UR5 arm is following a bounded joint trajectory back home.",
+        "failed": "The UR5 arm or active gripper cannot reach the recovery target.",
+    },
+    requires_env=True,
+)
+class RecoverBatteryHome(BaseSkill):
+    """Physically recover the named UR5 joints without resetting the scene."""
+
+    ARM_JOINT_NAMES = (
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint",
+    )
+    INNER_GRIPPER_JOINTS = (
+        "left_inner_finger_joint",
+        "right_inner_finger_joint",
+    )
+
+    def __init__(self, policy_device: str = "cuda", **running_params):
+        super().__init__()
+        self.policy_device = policy_device
+        self.running_params = running_params
+
+        def param(name, default):
+            return running_params.get(name, self.cfg.get(name, default))
+
+        # Legacy parameters remain valid fallbacks for direct callers.
+        self.steps = int(param("steps", 60))
+        self.hold_steps = int(param("hold_steps", 5))
+        self.max_hold_steps = int(param("max_hold_steps", 180))
+        has_new_duration = (
+            "min_trajectory_duration" in running_params
+            or "min_trajectory_duration" in self.cfg
+        )
+        self.min_trajectory_duration = float(param("min_trajectory_duration", 2.0))
+        self.use_legacy_duration = not has_new_duration
+        self.max_joint_velocity = float(param("max_joint_velocity", 0.5))
+        self.position_tolerance = float(param("position_tolerance", 0.05))
+        self.velocity_tolerance = float(param("velocity_tolerance", 0.08))
+        self.settle_steps = int(param("settle_steps", self.hold_steps))
+        self.settle_max_steps = int(param("settle_max_steps", self.max_hold_steps))
+        self.gripper_min_steps = int(param("gripper_min_steps", 20))
+        self.gripper_stable_steps = int(param("gripper_stable_steps", 5))
+        self.gripper_max_steps = int(param("gripper_max_steps", 60))
+        self.gripper_driver_tolerance = float(
+            param("gripper_driver_tolerance", 0.12)
+        )
+        self.diagnostics_interval = int(param("diagnostics_interval", 10))
+        self.joint_limit_margin = float(param("joint_limit_margin", 0.02))
+        self.target_joint_pos = running_params.get("target_joint_pos")
+        self.use_provided_target = bool(param("use_provided_target", False))
+
+        self.stage = "uninitialized"
+        self.init_error = None
+        self.recovered = False
+        self.control_dt = 0.0
+        self.trajectory_duration = 0.0
+        self.elapsed_time = 0.0
+        self.stage_step = 0
+        self.stable_steps = 0
+        self.robot = None
+        self.joint_names = []
+        self.arm_joint_ids = None
+        self.active_gripper_ids = None
+        self.main_gripper_ids = None
+        self.arm_start = None
+        self.arm_target = None
+        self.arm_zero_velocity = None
+        self.gripper_open_target = None
+
+    @staticmethod
+    def _select_nearest_equivalent(
+        current: torch.Tensor,
+        home: torch.Tensor,
+        limits: torch.Tensor,
+        margin: float = 0.0,
+    ) -> torch.Tensor:
+        """Select the nearest ``home + 2*pi*k`` candidate inside soft limits."""
+        two_pi = 2.0 * math.pi
+        nearest_k = torch.round((current - home) / two_pi)
+        offsets = torch.arange(-2, 3, device=current.device, dtype=current.dtype)
+        candidates = home.unsqueeze(-1) + two_pi * (
+            nearest_k.unsqueeze(-1) + offsets
+        )
+        lower = limits[..., 0].unsqueeze(-1) + margin
+        upper = limits[..., 1].unsqueeze(-1) - margin
+        valid = (candidates >= lower) & (candidates <= upper)
+        distance = torch.where(
+            valid,
+            torch.abs(candidates - current.unsqueeze(-1)),
+            torch.full_like(candidates, float("inf")),
+        )
+        if torch.any(~torch.any(valid, dim=-1)):
+            raise ValueError("no equivalent home target lies inside the soft joint limits")
+        candidate_index = torch.argmin(distance, dim=-1, keepdim=True)
+        return torch.gather(candidates, -1, candidate_index).squeeze(-1)
+
+    @staticmethod
+    def _quintic_reference(s: float) -> tuple[float, float]:
+        """Return quintic position blend and derivative with respect to ``s``."""
+        s = min(max(float(s), 0.0), 1.0)
+        blend = 10.0 * s**3 - 15.0 * s**4 + 6.0 * s**5
+        derivative = 30.0 * s**2 - 60.0 * s**3 + 30.0 * s**4
+        return blend, derivative
+
+    def _joint_ids(self, names: tuple[str, ...]) -> list[int]:
+        missing = [name for name in names if name not in self.joint_names]
+        if missing:
+            raise ValueError(f"missing required robot joints: {missing}")
+        return [self.joint_names.index(name) for name in names]
+
+    def _log_joint_diagnostics(
+        self, label: str, measured_pos: torch.Tensor, measured_vel: torch.Tensor
+    ):
+        errors = torch.abs(measured_pos - self.arm_target)
+        values = []
+        for local_id, name in enumerate(self.ARM_JOINT_NAMES):
+            values.append(
+                f"{name}:err={errors[0, local_id].item():.4f},"
+                f"vel={measured_vel[0, local_id].item():.4f}"
+            )
+        global_console.log(
+            "skill", f"[Skill: RecoverBatteryHome] {label}; " + "; ".join(values)
+        )
+
+    def _failure(self, reason: str) -> Action:
+        global_console.log("error", f"[Skill: RecoverBatteryHome] {reason}")
+        return Action(None, metadata={"info": "error", "reason": reason})
+
+    def initialize(self, env):
+        super().initialize(env)
+        try:
+            self.robot = env.scene["robot"]
+            info = self.robot.get_joint_control_info()
+            self.joint_names = list(info["joint_names"])
+            current = info["joint_pos"].to(env.device)
+            default = info["default_joint_pos"].to(env.device)
+            limits = info["soft_joint_pos_limits"].to(env.device)
+            if current.ndim == 1:
+                current = current.unsqueeze(0)
+                default = default.unsqueeze(0)
+            if limits.ndim == 2:
+                limits = limits.unsqueeze(0)
+            self.control_dt = float(info["control_dt"])
+            if self.control_dt <= 0.0:
+                raise ValueError(f"invalid control_dt={self.control_dt}")
+
+            arm_ids = self._joint_ids(self.ARM_JOINT_NAMES)
+            main_gripper_names = tuple(
+                name for name in self.joint_names if name.startswith("finger_joint_")
+            )
+            if not main_gripper_names:
+                raise ValueError("no active finger_joint_* gripper driver was found")
+            active_gripper_names = main_gripper_names + tuple(
+                name for name in self.INNER_GRIPPER_JOINTS if name in self.joint_names
+            )
+            active_gripper_ids = self._joint_ids(active_gripper_names)
+            main_gripper_ids = self._joint_ids(main_gripper_names)
+            self.arm_joint_ids = torch.tensor(
+                arm_ids, device=env.device, dtype=torch.long
+            )
+            self.active_gripper_ids = torch.tensor(
+                active_gripper_ids, device=env.device, dtype=torch.long
+            )
+            self.main_gripper_ids = torch.tensor(
+                main_gripper_ids, device=env.device, dtype=torch.long
+            )
+
+            self.arm_start = current[:, arm_ids].clone()
+            base_target = default[:, arm_ids].clone()
+            target_source = "robot.default_joint_pos"
+            if self.use_provided_target and self.target_joint_pos is not None:
+                provided = torch.as_tensor(
+                    self.target_joint_pos,
+                    device=env.device,
+                    dtype=current.dtype,
+                )
+                if provided.ndim == 1:
+                    provided = provided.unsqueeze(0)
+                if provided.shape[-1] == current.shape[-1]:
+                    provided = provided[:, arm_ids]
+                elif provided.shape[-1] != len(arm_ids):
+                    raise ValueError(
+                        "provided target must contain either all robot joints or the six arm joints"
+                    )
+                if provided.shape[0] == 1 and current.shape[0] > 1:
+                    provided = provided.expand(current.shape[0], -1)
+                base_target = provided
+                target_source = "provided target_joint_pos"
+
+            self.arm_target = self._select_nearest_equivalent(
+                self.arm_start,
+                base_target,
+                limits[:, arm_ids, :],
+                self.joint_limit_margin,
+            )
+            self.arm_zero_velocity = torch.zeros_like(self.arm_target)
+            delta = self.arm_target - self.arm_start
+            velocity_duration = (
+                1.875 * torch.max(torch.abs(delta)).item() / self.max_joint_velocity
+                if self.max_joint_velocity > 0.0
+                else float("inf")
+            )
+            legacy_duration = self.steps * self.control_dt if self.use_legacy_duration else 0.0
+            self.trajectory_duration = max(
+                self.min_trajectory_duration,
+                legacy_duration,
+                velocity_duration,
+            )
+            if not math.isfinite(self.trajectory_duration):
+                raise ValueError("max_joint_velocity must be greater than zero")
+
+            gripper_targets = []
+            for name in active_gripper_names:
+                gripper_targets.append(
+                    -0.785 if name in self.INNER_GRIPPER_JOINTS else 0.0
+                )
+            self.gripper_open_target = torch.tensor(
+                gripper_targets, device=env.device, dtype=current.dtype
+            ).unsqueeze(0).expand(current.shape[0], -1).clone()
+
+            self.stage = "arm_trajectory"
+            self.elapsed_time = 0.0
+            self.stage_step = 0
+            self.stable_steps = 0
+            self.recovered = False
+            for local_id, name in enumerate(self.ARM_JOINT_NAMES):
+                joint_id = arm_ids[local_id]
+                global_console.log(
+                    "skill",
+                    f"[Skill: RecoverBatteryHome] joint={name}, "
+                    f"current={self.arm_start[0, local_id].item():.5f}, "
+                    f"default={base_target[0, local_id].item():.5f}, "
+                    f"equivalent_target={self.arm_target[0, local_id].item():.5f}, "
+                    f"limits={limits[0, joint_id].detach().cpu().tolist()}",
+                )
+            global_console.log(
+                "skill",
+                f"[Skill: RecoverBatteryHome] initialized source={target_source}, "
+                f"control_dt={self.control_dt:.6f}s, duration={self.trajectory_duration:.3f}s, "
+                f"arm_ids={arm_ids}, active_gripper_ids={active_gripper_ids}",
+            )
+        except Exception as exc:
+            self.init_error = f"recover_home_initialization_failed: {exc}"
+            global_console.log("error", f"[Skill: RecoverBatteryHome] {self.init_error}")
+        return None
+
+    def _drive_arm(self, position: torch.Tensor, velocity: torch.Tensor):
+        full_pos, full_vel = self.robot.drive_joint_targets(
+            position, velocity, joint_ids=self.arm_joint_ids
+        )
+        return full_pos[:, self.arm_joint_ids], full_vel[:, self.arm_joint_ids]
+
+    def _worst_arm_joint(self, measured_pos: torch.Tensor) -> tuple[str, float]:
+        error = torch.abs(measured_pos - self.arm_target)[0]
+        local_id = int(torch.argmax(error).item())
+        return self.ARM_JOINT_NAMES[local_id], float(error[local_id].item())
+
+    def select_action(self, obs_dict: dict) -> Action:
+        if self.init_error is not None:
+            return self._failure(self.init_error)
+        if self.stage == "uninitialized" or self.arm_target is None:
+            return self._failure("recover_home_not_initialized")
+        if self.recovered:
+            return Action(
+                None,
+                metadata={"info": "finished", "reason": "recovered_home_and_opened_gripper"},
+            )
+
+        if self.stage == "arm_trajectory":
+            self.elapsed_time = min(
+                self.elapsed_time + self.control_dt, self.trajectory_duration
+            )
+            s = self.elapsed_time / self.trajectory_duration
+            blend, derivative = self._quintic_reference(s)
+            delta = self.arm_target - self.arm_start
+            target_pos = self.arm_start + blend * delta
+            target_vel = derivative * delta / self.trajectory_duration
+            measured_pos, measured_vel = self._drive_arm(target_pos, target_vel)
+            self.stage_step += 1
+            if self.diagnostics_interval > 0 and (
+                self.stage_step == 1
+                or self.stage_step % self.diagnostics_interval == 0
+                or s >= 1.0
+            ):
+                self._log_joint_diagnostics(
+                    f"trajectory {self.elapsed_time:.3f}/{self.trajectory_duration:.3f}s",
+                    measured_pos,
+                    measured_vel,
+                )
+            if s >= 1.0:
+                self.stage = "arm_settle"
+                self.stage_step = 0
+                self.stable_steps = 0
+            return Action(
+                None,
+                metadata={
+                    "info": "success",
+                    "reason": f"recovering_arm_quintic_s={s:.4f}",
+                    "step_applied": True,
+                },
+            )
+
+        if self.stage == "arm_settle":
+            measured_pos, measured_vel = self._drive_arm(
+                self.arm_target, self.arm_zero_velocity
+            )
+            self.stage_step += 1
+            position_error = torch.max(torch.abs(measured_pos - self.arm_target)).item()
+            speed = torch.max(torch.abs(measured_vel)).item()
+            if (
+                position_error <= self.position_tolerance
+                and speed <= self.velocity_tolerance
+            ):
+                self.stable_steps += 1
+            else:
+                self.stable_steps = 0
+            if self.diagnostics_interval > 0 and (
+                self.stage_step == 1
+                or self.stage_step % self.diagnostics_interval == 0
+            ):
+                self._log_joint_diagnostics(
+                    f"settle stable={self.stable_steps}/{self.settle_steps}",
+                    measured_pos,
+                    measured_vel,
+                )
+            if self.stable_steps >= max(self.settle_steps, 1):
+                self.stage = "gripper_open"
+                self.stage_step = 0
+                self.stable_steps = 0
+            elif self.stage_step >= max(self.settle_max_steps, 1):
+                name, error = self._worst_arm_joint(measured_pos)
+                return self._failure(
+                    f"arm_home_failed: worst_joint={name}, position_error={error:.5f}, "
+                    f"max_speed={speed:.5f}"
+                )
+            return Action(
+                None,
+                metadata={
+                    "info": "success",
+                    "reason": (
+                        f"settling_arm position_error={position_error:.5f}, "
+                        f"speed={speed:.5f}, stable={self.stable_steps}/{self.settle_steps}"
+                    ),
+                    "step_applied": True,
+                },
+            )
+
+        if self.stage == "gripper_open":
+            command_ids = torch.cat((self.arm_joint_ids, self.active_gripper_ids))
+            command_pos = torch.cat((self.arm_target, self.gripper_open_target), dim=-1)
+            command_vel = torch.zeros_like(command_pos)
+            full_pos, full_vel = self.robot.drive_joint_targets(
+                command_pos, command_vel, joint_ids=command_ids
+            )
+            self.stage_step += 1
+            main_target = torch.zeros(
+                (full_pos.shape[0], self.main_gripper_ids.numel()),
+                device=full_pos.device,
+                dtype=full_pos.dtype,
+            )
+            main_error = torch.max(
+                torch.abs(full_pos[:, self.main_gripper_ids] - main_target)
+            ).item()
+            if self.stage_step >= max(self.gripper_min_steps, 1) and (
+                main_error <= self.gripper_driver_tolerance
+            ):
+                self.stable_steps += 1
+            else:
+                self.stable_steps = 0
+            if self.diagnostics_interval > 0 and (
+                self.stage_step == 1
+                or self.stage_step % self.diagnostics_interval == 0
+            ):
+                global_console.log(
+                    "skill",
+                    f"[Skill: RecoverBatteryHome] gripper_open step={self.stage_step}, "
+                    f"main_driver_error={main_error:.5f}, "
+                    f"stable={self.stable_steps}/{self.gripper_stable_steps}",
+                )
+            if self.stable_steps >= max(self.gripper_stable_steps, 1):
+                self.recovered = True
+            elif self.stage_step >= max(self.gripper_max_steps, 1):
+                return self._failure(
+                    f"gripper_open_failed: main_driver_error={main_error:.5f}, "
+                    f"steps={self.stage_step}"
+                )
+            return Action(
+                None,
+                metadata={
+                    "info": "success",
+                    "reason": (
+                        f"opening_active_gripper error={main_error:.5f}, "
+                        f"stable={self.stable_steps}/{self.gripper_stable_steps}"
+                    ),
+                    "step_applied": True,
+                },
+            )
+
+        return self._failure(f"unknown_recovery_stage={self.stage}")
+
+
+@skill_register(
+    name="open_battery_box",
+    skill_type=SkillType.POLICY,
+    execution_mode=ExecutionMode.STEPACTION,
+    timeout=300.0,
+    criterion={
+        "successed": "The toolbox lid is open enough for the battery to be visible and reachable.",
+        "progress": "The robot is moving toward or touching the toolbox handle/lid to open it.",
+        "failed": "The robot cannot reach the toolbox handle or the lid remains closed after repeated attempts.",
+    },
+    requires_env=True,
+)
+class OpenBatteryBox(_BatteryVLAPolicySkill):
+    """Open the battery toolbox using the GO1 VLA instruction `openbox`.
+
+    PARAMETERS: None. This skill assumes the battery task scene is loaded and the box starts closed.
+    """
+
+    instruction = "openbox"
+    log_name = "OpenBatteryBox"
+    default_max_requests = 60
+
+
+@skill_register(
+    name="assemble_battery",
+    skill_type=SkillType.POLICY,
+    execution_mode=ExecutionMode.STEPACTION,
+    timeout=120.0,
+    criterion={
+        "successed": "The robot has grasped the battery and placed it into the target charger/toolbox location, then opened the gripper.",
+        "progress": "The robot is approaching, grasping, lifting, or placing the battery.",
+        "failed": "The battery is not grasped or cannot be placed after repeated attempts.",
+    },
+    requires_env=True,
+)
+class AssembleBattery(_BatteryVLAPolicySkill):
+    """Grasp and place the battery using the GO1 VLA instruction `assemblebattery`.
+
+    PARAMETERS: None. This skill should normally run after `open_battery_box` in the same environment episode.
+    """
+
+    instruction = "assemblebattery"
+    log_name = "AssembleBattery"
+    default_max_requests = 55
+
+
 @skill_register(
     name="open_box",
     skill_type=SkillType.POLICY,  # Could be SkillType.POLICY if you have a separate handler
@@ -744,6 +1305,12 @@ class LiftAndMoveBox(BaseSkill):
         action_np = self.action_client.predict_action(
             current_policy_obs
         )  # Get action from policy
+
+        #临时检查抓夹最后一维
+        global_console.log(
+             "skill",
+              f"[LiftAndMoveBox] action shape={action_np.shape}, gripper={action_np[..., -1]}"
+        )
 
         if not isinstance(action_np, np.ndarray):
             global_console.log(

@@ -79,14 +79,15 @@ class ManagerBasedRLEnv(ManagerBasedEnv, gym.Env):
             render_mode: The render mode for the environment. Defaults to None, which
                 is similar to ``"human"``.
         """
+        # -- counter for curriculum
+        self.common_step_counter = 0
+
         # initialize the base class to setup the scene.
         super().__init__(cfg=cfg)
         # store the render mode
         self.render_mode = render_mode
 
         # initialize data and constants
-        # -- counter for curriculum
-        self.common_step_counter = 0
         # -- init buffers
         self.episode_length_buf = torch.zeros(
             self.num_envs, device=self.device, dtype=torch.long
@@ -251,29 +252,7 @@ class ManagerBasedRLEnv(ManagerBasedEnv, gym.Env):
         # -- step interval events
         if "interval" in self.event_manager.available_modes:
             self.event_manager.apply(mode="interval", dt=self.step_dt)
-        # TODO: This is a temporary solution to handle the "press" event.
-        if "press" in self.event_manager.available_modes:
-            # apply step events
-            obs = self.observation_manager.compute_group("subtask_terms")
-            # extract the "press" term
-            if "press" in obs:
-                pressed = obs["press"]
-
-                # 初始化上一步状态
-                if not hasattr(self, "_last_pressed"):
-                    self._last_pressed = torch.zeros_like(
-                        pressed, dtype=torch.bool, device=pressed.device
-                    )
-
-                # 检测 rising edge（从 False 变 True）
-                newly_pressed = (~self._last_pressed) & pressed
-
-                if newly_pressed.any():
-                    env_ids = newly_pressed.nonzero(as_tuple=False).squeeze(-1)
-                    self.event_manager.apply(mode="press", env_ids=env_ids)
-
-                # 更新上一步状态
-                self._last_pressed = pressed.clone()
+        self._apply_rising_edge_events()
 
         # -- compute observations
         # note: done after reset to get the correct observations for reset envs
@@ -287,6 +266,38 @@ class ManagerBasedRLEnv(ManagerBasedEnv, gym.Env):
             self.reset_time_outs,
             self.extras,
         )
+
+    def _apply_rising_edge_events(self) -> None:
+        """Apply press, touch, and move events once on each observation rising edge."""
+        event_terms = (
+            ("press", "press", "_last_pressed"),
+            ("touch", "touch", "_last_touched"),
+            ("move", "lift", "_last_lifted"),
+        )
+        active_modes = set(self.event_manager.available_modes)
+        if not any(mode in active_modes for mode, _, _ in event_terms):
+            return
+
+        try:
+            observations = self.observation_manager.compute_group("subtask_terms")
+        except (KeyError, ValueError):
+            return
+        if not isinstance(observations, dict):
+            return
+
+        for mode, term_name, state_name in event_terms:
+            if mode not in active_modes or term_name not in observations:
+                continue
+            current = observations[term_name].to(dtype=torch.bool)
+            previous = getattr(self, state_name, None)
+            if previous is None or previous.shape != current.shape:
+                previous = torch.zeros_like(current, dtype=torch.bool, device=current.device)
+
+            newly_active = (~previous) & current
+            if newly_active.any():
+                env_ids = newly_active.nonzero(as_tuple=False).squeeze(-1)
+                self.event_manager.apply(mode=mode, env_ids=env_ids)
+            setattr(self, state_name, current.clone())
 
     def render(self, recompute: bool = False) -> np.ndarray | None:
         """Run rendering without stepping through the physics.

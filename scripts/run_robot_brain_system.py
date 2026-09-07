@@ -110,7 +110,7 @@ def backend_worker(cfg: DictConfig):
     )
 
     try:
-        running_times = 30
+        running_times = int(cfg.get("task", {}).get("run_count", 10))
         success_times = 0
         failed_times = 0
 

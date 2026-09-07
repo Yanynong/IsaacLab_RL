@@ -77,3 +77,9 @@ robot_brain_system/conf/override
 
 
 docker/export
+
+# Large model weights
+thirdparty/Cutie/weights/*.pth
+thirdparty/sam2/checkpoints/*.pt
+source/isaaclab_new/
+docs/中期报告-0614.docx
