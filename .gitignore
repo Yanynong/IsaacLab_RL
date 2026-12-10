@@ -83,3 +83,7 @@ thirdparty/Cutie/weights/*.pth
 thirdparty/sam2/checkpoints/*.pt
 source/isaaclab_new/
 docs/中期报告-0614.docx
+# Local integration backups and copied simulation assets are not source changes.
+.integration_backup/
+source/isaaclab_assets/data/c108_battery/
+models/battery_pixelsac/*.pt

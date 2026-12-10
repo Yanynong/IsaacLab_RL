@@ -4,15 +4,18 @@ defaults:
   - brain: config
   - _self_
   - override: buaa
+  - deployment: c108_pixelsac
 
 # 任务执行配置
 task:
   auto_start: false  # 启动后是否自动执行任务 (true: 自动执行，false: 等待用户命令)
   run_count: 10  # auto_start=true 时自动统计的完整流程运行次数
-  battery_open_retry: true  # 开箱失败/超时后先恢复机械臂，再重置阶段环境并重试
+  battery_open_retry: true  # 开箱失败/超时后回位并仅重置箱子；抓取重试保留电池
   battery_recovery_enabled: true
-  battery_recovery_max_joint_velocity: 0.5  # rad/s，六轴回位速度上限
-  battery_recovery_min_trajectory_duration: 2.0  # s，五次轨迹最短时间
+  # battery_recovery_max_joint_velocity: 0.5  # rad/s，六轴回位速度上限
+  # battery_recovery_min_trajectory_duration: 2.0  # s，五次轨迹最短时间
+  battery_recovery_max_joint_velocity: 1.5  # rad/s，六轴回位速度上限
+  battery_recovery_min_trajectory_duration: 1.0  # s，五次轨迹最短时间
   battery_recovery_position_tolerance: 0.05  # rad
   battery_recovery_velocity_tolerance: 0.08  # rad/s
   battery_recovery_settle_steps: 8
@@ -44,6 +47,10 @@ test_scenes:
     grasp_spanner: 300.0
     long_sequence: 900.0    # 15 分钟
     full_task: 900.0        # 15 分钟
+    # 电池自动测试：每次技能执行的等待上限，超时消耗一次尝试
+    open_battery_box: 300.0
+    assemble_battery: 120.0
+    recover_battery_home: 300.0
   
   # 基础场景（技能完成即结束，不需要 agent 自主判断）
   basic_scenes:
@@ -108,10 +115,10 @@ skills:
     drop_detection:
       enabled: true
       grasp_distance_threshold: 0.20  # m，电池靠近末端且夹爪闭合后视为抓持候选
-      release_distance_threshold: 0.24  # m，抓持后电池与末端分离超过该距离
+      release_distance_threshold: 0.24  # m，电池到夹爪参考点的最小分离距离
       lift_height_threshold: 0.04  # m，相对本次技能起点抬升后启用掉落检测
-      fall_distance_threshold: 0.05  # m，相对抓持后的最高点下降量
-      consecutive_steps: 2
+      fall_distance_threshold: 0.05  # m，相对本次技能记录的最高点下降量
+      consecutive_steps: 2  # 分离和下降同时满足一次即确认掉落
       gripper_closed_threshold: 0.10  # rad，finger_joint_* 驱动关节闭合阈值
       manual_drop_z_offset: 0.12  # m，/drop_battery 人为掉落的向下位移
       manual_drop_down_velocity: -0.50  # m/s

@@ -1,5 +1,13 @@
 # ui_run_robot_brain_system.py
 
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from robot_brain_system.bootstrap import activate_local_extensions
+
+activate_local_extensions()
+
 import time
 import traceback
 import multiprocessing

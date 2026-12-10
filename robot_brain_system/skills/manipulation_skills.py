@@ -84,9 +84,10 @@ def quat_normalize(quat):
 
 
 class GO1Client:
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, timeout: float = 10.0):
         self.host = host
         self.port = port
+        self.timeout = float(timeout)
 
     def predict_action(self, payload: Dict[str, Any]) -> np.ndarray | None:
         """使用 msgpack 传输 numpy 数据，效率高且支持二进制"""
@@ -102,7 +103,7 @@ class GO1Client:
             f"http://{self.host}:{self.port}/act",
             data=packed,
             headers={"Content-Type": "application/msgpack"},
-            timeout=10.0,  # 添加超时保护
+            timeout=self.timeout,
         )
 
         if response.status_code != 200:
@@ -140,15 +141,46 @@ class _BatteryVLAPolicySkill(BaseSkill):
 
     def __init__(self, policy_device: str = "cuda", **running_params):
         super().__init__()
+        from copy import deepcopy
+
+        skill_name = "assemble_battery" if self.instruction == "assemblebattery" else "open_battery_box"
+        supplied_cfg = running_params.pop("_skill_config", None)
+        self.cfg = deepcopy(supplied_cfg if supplied_cfg is not None
+                            else self.full_cfg.get("skills", {}).get(skill_name, {}))
+        for key in ("backend", "host", "port", "request_timeout", "ctrl_freq", "max_requests", "replan_interval"):
+            if key in running_params:
+                self.cfg[key] = running_params[key]
         self.policy_device = policy_device
         self.running_params = running_params
         self.action_client = GO1Client(
             host=self.cfg.get("host", "localhost"),
             port=self.cfg.get("port", 2000),
+            timeout=self.cfg.get("request_timeout", 10.0),
         )
         self.ctrl_freq = float(self.cfg.get("ctrl_freq", 30.0))
         self.max_requests = int(self.cfg.get("max_requests", self.default_max_requests))
         self.replan_interval = int(self.cfg.get("replan_interval", 15))
+        self.backend = self.cfg.get("backend", "vla")
+        self.noise_policy = None
+        if self.backend not in ("vla", "pixelsac_vla"):
+            raise ValueError(f"Unknown battery policy backend: {self.backend}")
+        if self.backend == "pixelsac_vla":
+            from robot_brain_system.policies.battery_pixelsac_policy import (
+                FrozenVLAClient, cached_battery_policy,
+            )
+
+            if self.instruction != "assemblebattery" or self.replan_interval != 15:
+                raise ValueError("PixelSAC requires assemblebattery and replan_interval=15")
+            pixel_cfg = self.cfg.get("pixelsac", {})
+            self.noise_policy = cached_battery_policy(
+                pixel_cfg.get("checkpoint", "models/battery_pixelsac/actor.pt"),
+                pixel_cfg.get("device", "cpu"), pixel_cfg.get("noise_mode", "learned"),
+                float(pixel_cfg.get("alpha", 1.0)),
+            )
+            self.action_client = FrozenVLAClient(
+                self.cfg.get("host", "127.0.0.1"), self.cfg.get("port", 2000),
+                timeout=self.cfg.get("request_timeout", 60.0),
+            )
         self.num_requests = 0
         self.camera_keys = {
             "camera_top": "top",
@@ -160,12 +192,18 @@ class _BatteryVLAPolicySkill(BaseSkill):
             "skill",
             f"[Skill: {self.log_name}] Initialized with instruction={self.instruction}, "
             f"ctrl_freq={self.ctrl_freq}, max_requests={self.max_requests}, "
-            f"replan_interval={self.replan_interval}",
+            f"replan_interval={self.replan_interval}, backend={self.backend}",
         )
 
     def initialize(self, *args, **kwargs):
         super().initialize(*args, **kwargs)
         self.num_requests = 0
+        if self.backend == "pixelsac_vla":
+            capabilities = self.action_client.check_shared_noise_support()
+            global_console.log("skill", f"[PixelSAC] actor={self.noise_policy.checkpoint}, "
+                               f"device={self.noise_policy.device}, mode={self.noise_policy.noise_mode}, "
+                               f"alpha={self.noise_policy.alpha}, "
+                               f"VLA={capabilities}")
         return None
 
     @staticmethod
@@ -175,6 +213,12 @@ class _BatteryVLAPolicySkill(BaseSkill):
         return np.asarray(value)
 
     def _build_payload(self, obs_dict: dict) -> Dict[str, Any]:
+        if self.backend == "pixelsac_vla":
+            from robot_brain_system.policies.battery_pixelsac_policy import build_vla_payload
+
+            payload = build_vla_payload(obs_dict, instruction=self.instruction, ctrl_freq=self.ctrl_freq)
+            payload["initial_noisy_action"] = self.noise_policy.noise(obs_dict)
+            return payload
         policy_obs_key = "policy"
         if policy_obs_key not in obs_dict:
             raise ValueError(
@@ -218,6 +262,9 @@ class _BatteryVLAPolicySkill(BaseSkill):
             action_tensor = action_tensor.unsqueeze(0)
         elif action_tensor.ndim != 3:
             raise ValueError(f"Unsupported GO1 action shape {tuple(action_tensor.shape)}")
+        if self.backend == "pixelsac_vla" and (tuple(action_tensor.shape) != (1, 30, 7)
+                                               or not torch.isfinite(action_tensor).all()):
+            raise ValueError("PixelSAC VLA returned invalid actions")
 
         # Match play_go1.py: GO1 predicts a 30-step chunk, but the client only
         # executes replan_interval steps before requesting a fresh prediction.
@@ -226,10 +273,20 @@ class _BatteryVLAPolicySkill(BaseSkill):
             action_tensor = action_tensor[:, : self.replan_interval, :]
 
         self.num_requests += 1
+        metrics = {}
+        if self.noise_policy is not None:
+            metrics = dict(self.noise_policy.last_metrics, vla_ms=self.action_client.last_latency_ms,
+                           backend=self.backend, actor_sha256=self.noise_policy.actor_sha256)
+            global_console.log("skill", f"[PixelSAC] query={self.num_requests}, {metrics}")
         return Action(
             action_tensor,
-            metadata={"info": "success", "reason": f"{self.log_name}_policy_action"},
+            metadata={"info": "success", "reason": f"{self.log_name}_policy_action", "policy_metrics": metrics},
         )
+
+    def cleanup(self):
+        if self.backend == "pixelsac_vla":
+            self.action_client.close()
+        super().cleanup()
 
 
 @skill_register(

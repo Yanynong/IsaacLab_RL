@@ -25,7 +25,8 @@ class BatteryDropDetector:
     transitions can be unit-tested without starting Isaac Sim.  A drop is only
     armed after the battery has been close to a closed gripper and lifted above
     the height observed when the assemble skill started.  This prevents normal
-    approach motion from being classified as a drop.
+    approach motion from being classified as a drop. Commanded releases and
+    the target placement region protect normal placement before stable success.
     """
 
     def __init__(
@@ -33,10 +34,10 @@ class BatteryDropDetector:
         *,
         enabled: bool = True,
         grasp_distance_threshold: float = 0.20,
-        release_distance_threshold: float = 0.24,
+        release_distance_threshold: float = 0.08,
         lift_height_threshold: float = 0.04,
-        fall_distance_threshold: float = 0.05,
-        consecutive_steps: int = 2,
+        fall_distance_threshold: float = 0.03,
+        consecutive_steps: int = 1,
     ):
         self.enabled = bool(enabled)
         self.grasp_distance_threshold = float(grasp_distance_threshold)
@@ -55,12 +56,15 @@ class BatteryDropDetector:
         self.drop_steps = 0
         self.drop_reported = False
         self.force_drop_pending = False
+        self.release_started = False
+        self.release_height = None
+        self.drop_suppression_reason = None
 
     def request_forced_drop(self) -> bool:
         # Manual injection is only meaningful after the detector has observed
         # a real grasp followed by a lift.  Do not let a test command turn an
         # arbitrary approach pose into a false recovery episode.
-        if not self.active or not self.armed:
+        if not self.active or not self.armed or self.release_started:
             return False
         self.force_drop_pending = True
         return True
@@ -72,6 +76,8 @@ class BatteryDropDetector:
         height: float,
         gripper_closed: bool,
         placement_success: bool = False,
+        gripper_open_commanded: bool = False,
+        placement_region_reached: bool = False,
     ) -> bool:
         if not self.active or self.drop_reported:
             return False
@@ -79,6 +85,7 @@ class BatteryDropDetector:
         height = float(height)
         distance_to_gripper = float(distance_to_gripper)
         self.peak_height = max(self.peak_height, height)
+        self.drop_suppression_reason = None
 
         # A manual /drop_battery command is authoritative.  The physical
         # separation is still applied by the server command, while this flag
@@ -97,6 +104,7 @@ class BatteryDropDetector:
         held_now = (
             bool(gripper_closed)
             and distance_to_gripper <= self.grasp_distance_threshold
+            and not gripper_open_commanded
         )
         if held_now:
             self.seen_grasp = True
@@ -106,6 +114,31 @@ class BatteryDropDetector:
             and height >= self.initial_height + self.lift_height_threshold
         ):
             self.armed = True
+
+        # The commanded opening is authoritative even while the physical
+        # fingers still look closed. Latch the release across later close
+        # commands during retreat; a new nearby grasp AND lift must re-arm it.
+        if self.armed and gripper_open_commanded and not self.release_started:
+            self.release_started = True
+            self.release_height = height
+        if self.release_started:
+            if held_now and height >= self.release_height + self.lift_height_threshold:
+                self.release_started = False
+                self.initial_height = self.release_height
+                self.peak_height = height
+                self.drop_steps = 0
+            else:
+                self.drop_steps = 0
+                self.drop_suppression_reason = "intentional_release"
+                return False
+
+        # Normal lowering into the charger may satisfy distance/fall thresholds
+        # before the gripper opens or the stable-success counter reaches ten.
+        # This is only a drop guard; it never declares task success.
+        if placement_region_reached:
+            self.drop_steps = 0
+            self.drop_suppression_reason = "placement_region"
+            return False
 
         separated = distance_to_gripper >= self.release_distance_threshold
         fell_from_peak = (
@@ -121,6 +154,287 @@ class BatteryDropDetector:
             self.active = False
             return True
         return False
+
+
+def battery_near_charger(
+    env, xy_radius: float = 0.18, z_threshold: float = 0.08,
+    charger_z_offset: float = 0.0,
+):
+    """Original placement geometry shared by business success and the drop guard."""
+    import torch
+
+    task_env = getattr(env, "unwrapped", env)
+    charger_pos_local = torch.tensor([1.52645, -3.35, 2.79005], device=task_env.device)
+    charger_pos_w = task_env.scene.env_origins[:, :3] + charger_pos_local
+    pos_diff = task_env.scene["battery"].data.root_pos_w - charger_pos_w
+    return ((torch.linalg.norm(pos_diff[:, :2], dim=1) < xy_radius)
+            & (torch.abs(pos_diff[:, 2] - charger_z_offset) < z_threshold))
+
+
+def release_gripper_and_drop_battery(
+    env, *, z_offset: float, downward_velocity: float, inject_drop: bool = True,
+    require_handle_release: bool = False,
+) -> dict:
+    """Release at the current arm pose, then finish opening without VLA steps.
+
+    Resolve everything before changing targets.  Once release starts, report an
+    accepted command even if physical opening fails: resuming the interrupted
+    action chunk against a partially changed scene would be incorrect.
+    With inject_drop=False, only the gripper is controlled; battery pose and
+    velocity are never written.
+    """
+    import torch
+
+    robot = env.scene["robot"]
+    battery = env.scene["battery"] if inject_drop else None
+    contact_sensor = env.scene["contact_sensor"] if require_handle_release else None
+    gripper_action = env.action_manager.get_term("gripper_action")
+    driver_ids, _ = robot.find_joints("finger_joint_.*")
+    if len(driver_ids) == 0:
+        raise RuntimeError("No finger_joint_* gripper drivers found")
+    held_joint_pos = robot.data.joint_pos.clone()
+    held_joint_vel = torch.zeros_like(held_joint_pos)
+    if robot.data.joint_pos_target.shape != held_joint_pos.shape:
+        raise RuntimeError("Robot joint targets do not match measured joint positions")
+    open_action = torch.ones(
+        (env.num_envs, gripper_action.action_dim),
+        device=env.device,
+        dtype=held_joint_pos.dtype,
+    )
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    if inject_drop:
+        old_pos = battery.data.root_pos_w.clone()
+        target_pos = old_pos.clone()
+        target_pos[:, 2] -= z_offset
+        target_pose = torch.cat((target_pos, battery.data.root_quat_w.clone()), dim=-1)
+        target_velocity = torch.zeros(
+            (env.num_envs, 6), device=env.device, dtype=target_pos.dtype
+        )
+        target_velocity[:, 2] = downward_velocity
+    is_rendering = env.sim.has_gui() or env.sim.has_rtx_sensors()
+    result = {
+        "success": True,
+        "release_started": True,
+        "battery_dropped": False,
+        "z_offset": z_offset,
+        "downward_velocity": downward_velocity,
+        "gripper_open": False,
+        "gripper_control_steps": 0,
+        "gripper_stable_steps": 0,
+        "gripper_driver_error": None,
+    }
+    if inject_drop:
+        result["old_position"] = old_pos.detach().cpu().tolist()
+        result["new_position"] = target_pos.detach().cpu().tolist()
+    if require_handle_release:
+        result.update(handle_released=False, handle_release_stable_steps=0,
+                      handle_contact_force=None)
+    try:
+        # Retain all current joints, then let the configured binary action
+        # replace only its gripper targets (including the inner fingers).
+        robot.set_joint_position_target(held_joint_pos)
+        robot.set_joint_velocity_target(held_joint_vel)
+        gripper_action.process_actions(open_action)
+        gripper_action.apply_actions()
+        open_joint_targets = robot.data.joint_pos_target.clone()
+
+        # Keep the original injection pose/velocity relative to command entry;
+        # opening the gripper must not consume the requested drop displacement.
+        if inject_drop:
+            battery.write_root_pose_to_sim(target_pose, env_ids=env_ids)
+            result["battery_dropped"] = True
+            battery.write_root_velocity_to_sim(target_velocity, env_ids=env_ids)
+        if hasattr(env.sim, "forward"):
+            env.sim.forward()
+
+        for control_step in range(1, 61):
+            robot.set_joint_position_target(open_joint_targets)
+            robot.set_joint_velocity_target(held_joint_vel)
+            for _ in range(env.cfg.decimation):
+                env._sim_step_counter += 1
+                env.scene.write_data_to_sim()
+                env.sim.step(render=False)
+                if (
+                    env._sim_step_counter % env.cfg.sim.render_interval == 0
+                    and is_rendering
+                ):
+                    env.sim.render()
+                env.scene.update(dt=env.physics_dt)
+
+            driver_error = torch.max(
+                torch.abs(
+                    robot.data.joint_pos[:, driver_ids]
+                    - open_joint_targets[:, driver_ids]
+                )
+            ).item()
+            result["gripper_control_steps"] = control_step
+            result["gripper_driver_error"] = driver_error
+            if control_step >= 20 and driver_error <= 0.12:
+                result["gripper_stable_steps"] += 1
+            else:
+                result["gripper_stable_steps"] = 0
+            result["gripper_open"] = result["gripper_stable_steps"] >= 5
+            if require_handle_release:
+                # The configured sensor period is 0.2 s. Read a fresh contact
+                # sample on every control step rather than counting a cached
+                # zero-force sample five times.
+                contact_sensor.update(0.0, force_recompute=True)
+                forces = contact_sensor.data.force_matrix_w
+                if forces is None or forces.numel() == 0 or not torch.isfinite(forces).all():
+                    raise RuntimeError("Handle sensor has no valid filtered gripper contact forces")
+                force = torch.linalg.vector_norm(forces, dim=-1).max().item()
+                result["handle_contact_force"] = force
+                if control_step >= 20 and driver_error <= 0.12 and force <= 0.1:
+                    result["handle_release_stable_steps"] += 1
+                else:
+                    result["handle_release_stable_steps"] = 0
+                result["handle_released"] = result["handle_release_stable_steps"] >= 5
+            if result["gripper_open"] and (
+                not require_handle_release or result["handle_released"]
+            ):
+                break
+        if not result["gripper_open"]:
+            result["gripper_open_error"] = (
+                "Gripper did not open within 60 control steps; "
+                f"main_driver_error={result['gripper_driver_error']:.5f}"
+            )
+        elif require_handle_release and not result["handle_released"]:
+            result["handle_release_error"] = (
+                "Handle contact did not clear within 60 control steps; "
+                f"filtered_force={result['handle_contact_force']:.5f} N"
+            )
+    except Exception as exc:
+        result["error"] = str(exc)
+        result["gripper_open_error"] = str(exc)
+    return result
+
+
+def open_battery_gripper(env) -> dict:
+    """Physically open the gripper at the current arm pose; never write battery state."""
+    return release_gripper_and_drop_battery(
+        env, z_offset=0.0, downward_velocity=0.0, inject_drop=False
+    )
+
+
+def capture_battery_box_root_pose(env):
+    """Save the measured world-frame root pose once, after startup warm-up.
+
+    The USD articulation root can be offset/rotated inside the spawned prim.
+    cfg.init_state/default_root_state describe the spawn frame, so they cannot
+    be used as the measured articulation root pose for this asset.
+    """
+    import torch
+
+    saved = getattr(env, "_battery_box_initial_root_pose_w", None)
+    if saved is not None:
+        return saved.clone()
+    box = env.scene["box"]
+    pose = torch.cat((box.data.root_pos_w, box.data.root_quat_w), dim=-1).detach().clone()
+    if pose.shape != (env.num_envs, 7) or not torch.isfinite(pose).all():
+        raise RuntimeError("Invalid measured battery box root pose at startup")
+    env._battery_box_initial_root_pose_w = pose
+    return pose.clone()
+
+
+def reset_battery_box_root(env) -> None:
+    """Restore the startup world root pose; never add origins or write other assets."""
+    import torch
+
+    saved = getattr(env, "_battery_box_initial_root_pose_w", None)
+    if saved is None:
+        # A lazy snapshot here could save a box that has already been knocked
+        # away. Never fall back to the spawn-frame default_root_state either.
+        raise RuntimeError("Battery box startup root pose was not captured")
+    box = env.scene["box"]
+    pose = saved.clone()
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    box.write_root_pose_to_sim(pose, env_ids=env_ids)
+    box.write_root_velocity_to_sim(
+        torch.zeros((env.num_envs, 6), device=pose.device, dtype=pose.dtype), env_ids=env_ids
+    )
+
+
+def capture_battery_test_scene(env):
+    """Freeze measured startup states, including USD offsets, once after warm-up."""
+    import torch
+
+    saved = getattr(env, "_battery_test_initial_scene", None)
+    if saved is not None:
+        return saved
+    articulation_paths = [a.cfg.prim_path.rstrip("/") for a in env.scene.articulations.values()]
+    saved = {"articulations": {}, "rigid_objects": {}, "decimation": env.cfg.decimation}
+    for family in ("articulations", "rigid_objects"):
+        for name, asset in getattr(env.scene, family).items():
+            # The handle is also exposed as a rigid-object view of a box link.
+            # Restore it through its articulation, never teleport a child twice.
+            if family == "rigid_objects" and any(
+                asset.cfg.prim_path.startswith(path + "/") for path in articulation_paths
+            ):
+                continue
+            state = {"root_pose": torch.cat(
+                (asset.data.root_pos_w, asset.data.root_quat_w), dim=-1
+            ).detach().clone()}
+            if family == "articulations":
+                state["joint_pos"] = asset.data.joint_pos.detach().clone()
+            if not all(torch.isfinite(value).all() for value in state.values()):
+                raise RuntimeError(f"Invalid startup state for battery scene asset '{name}'")
+            saved[family][name] = state
+    env._battery_test_initial_scene = saved
+    return saved
+
+
+def set_battery_box_joint_state(env, target_joint_pos):
+    import torch
+
+    box = env.scene["box"]
+    joint_ids, _ = box.find_joints("boxjoint")
+    if not len(joint_ids):
+        raise RuntimeError("Battery toolbox has no boxjoint")
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    positions = torch.full((env.num_envs, len(joint_ids)), float(target_joint_pos), device=env.device)
+    velocities = torch.zeros_like(positions)
+    box.set_joint_position_target(positions, joint_ids=joint_ids, env_ids=env_ids)
+    box.set_joint_velocity_target(velocities, joint_ids=joint_ids, env_ids=env_ids)
+    box.write_joint_state_to_sim(positions, velocities, joint_ids=joint_ids, env_ids=env_ids)
+
+
+def refresh_battery_observation(env):
+    """Render changed transforms, then explicitly invalidate all policy camera caches."""
+    env.sim.forward()
+    env.sim.render()
+    env.scene.update(dt=0.0)
+    for name in ("topcamera", "sidecamera", "wristcamera"):
+        env.scene.sensors[name].update(0.0, force_recompute=True)
+    env.obs_buf = env.observation_manager.compute()
+    return env.obs_buf
+
+
+def prepare_battery_test_scene(env, box_joint_pos):
+    """Restore every dynamic asset before any physics step; publish only fresh images."""
+    import torch
+
+    saved = getattr(env, "_battery_test_initial_scene", None)
+    if saved is None:
+        raise RuntimeError("Battery test startup scene was not captured")
+    env.cfg.decimation = saved["decimation"]
+    env.reset()  # Reset task managers/events without advancing physics.
+    env_ids = torch.arange(env.num_envs, device=env.device, dtype=torch.long)
+    for family in ("articulations", "rigid_objects"):
+        for name, state in saved[family].items():
+            asset = env.scene[name]
+            asset.write_root_pose_to_sim(state["root_pose"].clone(), env_ids=env_ids)
+            asset.write_root_velocity_to_sim(torch.zeros((env.num_envs, 6), device=env.device), env_ids=env_ids)
+            if family == "articulations":
+                pos = state["joint_pos"].clone()
+                vel = torch.zeros_like(pos)
+                asset.write_joint_state_to_sim(pos, vel, env_ids=env_ids)
+                asset.set_joint_position_target(pos, env_ids=env_ids)
+                asset.set_joint_velocity_target(vel, env_ids=env_ids)
+                asset.set_joint_effort_target(torch.zeros_like(pos), env_ids=env_ids)
+    set_battery_box_joint_state(env, box_joint_pos)
+    env.scene.write_data_to_sim()
+    observation = refresh_battery_observation(env)
+    return observation, {"success": True}
 
 
 def dynamic_set_attr(obj: object, kwargs: dict, path: list = []):
@@ -271,6 +585,12 @@ def receive_message(sock: socket.socket) -> Dict[str, Any]:
 
 
 def main():
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from robot_brain_system.bootstrap import activate_local_extensions
+
+    activate_local_extensions()
     parser = argparse.ArgumentParser(description="Isaac Lab Pure Environment Server")
     parser.add_argument("--socket", type=str, required=True, help="Unix socket path")
     parser.add_argument(
@@ -403,6 +723,16 @@ def main():
 
             print(f"[IsaacLabServer] Warm-up complete after {warmup_steps} steps")
 
+        if "battery" in _env.scene.keys() and "box" in _env.scene.keys():
+            initial_box_pose = capture_battery_box_root_pose(_env)
+            initial_scene = capture_battery_test_scene(_env)
+            print(
+                "[IsaacLabServer] Captured battery box startup world root pose: "
+                f"{initial_box_pose.cpu().tolist()}"
+            )
+            print("[IsaacLabServer] Captured battery test startup assets: "
+                  f"{list(initial_scene['articulations']) + list(initial_scene['rigid_objects'])}")
+
         # Helper function to prepare observation
         def _prepare_observation(obs_dict):
             """Prepare observation for shared memory transfer."""
@@ -418,7 +748,8 @@ def main():
                                 obs_dict_out[obs_key][key] = val
 
                     else:
-                        obs_dict_out[obs_key] = obs_dict[obs_key]
+                        value = obs_dict[obs_key]
+                        obs_dict_out[obs_key] = value.detach().cpu() if isinstance(value, torch.Tensor) else value
 
             return {
                 "data": obs_dict_out,
@@ -451,21 +782,14 @@ def main():
         ):
             task_env = getattr(env, "unwrapped", env)
             robot = task_env.scene["robot"]
-            battery = task_env.scene["battery"]
 
             # The charger is a volume asset, so success should mean the released
             # battery is near the charger body, not at a millimeter-accurate pose.
             # The configured charger origin is used as the center of this loose
             # placement region.
-            charger_pos_local = torch.tensor([1.52645, -3.35, 2.79005], device=task_env.device)
-            charger_pos_w = task_env.scene.env_origins[:, :3] + charger_pos_local
-            pos_diff = battery.data.root_pos_w - charger_pos_w
-
-            xy_dist = torch.linalg.norm(pos_diff[:, :2], dim=1)
-            near_charger = xy_dist < xy_radius
-            near_charger = torch.logical_and(
-                near_charger,
-                torch.abs(pos_diff[:, 2] - charger_z_offset) < z_threshold,
+            near_charger = battery_near_charger(
+                task_env, xy_radius=xy_radius, z_threshold=z_threshold,
+                charger_z_offset=charger_z_offset,
             )
 
             gripper_open_val = torch.tensor([-0.03], device=task_env.device)
@@ -541,15 +865,15 @@ def main():
                 "grasp_distance_threshold", 0.20
             ),
             release_distance_threshold=battery_drop_cfg.get(
-                "release_distance_threshold", 0.24
+                "release_distance_threshold", 0.08
             ),
             lift_height_threshold=battery_drop_cfg.get(
                 "lift_height_threshold", 0.04
             ),
             fall_distance_threshold=battery_drop_cfg.get(
-                "fall_distance_threshold", 0.05
+                "fall_distance_threshold", 0.03
             ),
-            consecutive_steps=battery_drop_cfg.get("consecutive_steps", 2),
+            consecutive_steps=battery_drop_cfg.get("consecutive_steps", 1),
         )
         battery_gripper_closed_threshold = float(
             battery_drop_cfg.get("gripper_closed_threshold", 0.10)
@@ -777,15 +1101,54 @@ def main():
                                     detector_was_armed = (
                                         battery_drop_detector.armed
                                     )
+                                    raw_gripper_action = float(
+                                        _env.action_manager.get_term("gripper_action").raw_actions[0, 0].item()
+                                    )
+                                    gripper_open_commanded = raw_gripper_action >= 0.0
+                                    placement_region_reached = False
+                                    if assemble_skill_cfg.get("success_item") == "battery_stacked":
+                                        success_params = getattr(
+                                            success_item_map.get(skill_name, {}).get("success_item"), "params", {}
+                                        ) or {}
+                                        region_params = {key: success_params[key] for key in
+                                                         ("xy_radius", "z_threshold", "charger_z_offset")
+                                                         if key in success_params}
+                                        placement_region_reached = bool(
+                                            battery_near_charger(_env, **region_params)[0].item()
+                                        )
+                                    elif "PixelSAC" in cli_args.task:
+                                        from isaaclab_tasks.manager_based.manipulation.move_battery.mdp.pixelsac_terminations import battery_in_placement_region
+
+                                        success_params = getattr(
+                                            success_item_map.get(skill_name, {}).get("success_item"), "params", {}
+                                        ) or {}
+                                        region_params = {key: success_params[key] for key in
+                                                         ("battery_cfg", "success_center", "success_box_size")
+                                                         if key in success_params}
+                                        placement_region_reached = bool(
+                                            battery_in_placement_region(_env, **region_params)[0].item()
+                                        )
+                                    previous_suppression = battery_drop_detector.drop_suppression_reason
                                     battery_dropped_flag = battery_drop_detector.update(
                                         distance_to_gripper=distance,
                                         height=battery_height,
                                         gripper_closed=gripper_closed,
                                         placement_success=bool(skill_success_flag),
+                                        gripper_open_commanded=gripper_open_commanded,
+                                        placement_region_reached=placement_region_reached,
                                     )
+                                    suppression = battery_drop_detector.drop_suppression_reason
+                                    if suppression and suppression != previous_suppression:
+                                        print(
+                                            "[IsaacLabServer] Battery placement guard: "
+                                            f"{suppression}; raw_gripper_action={raw_gripper_action:.4f}, "
+                                            f"placement_region_reached={placement_region_reached}; "
+                                            "continuing policy and waiting for placement success"
+                                        )
                                     if (
                                         not detector_was_armed
                                         and battery_drop_detector.armed
+                                        and not battery_drop_detector.release_started
                                     ):
                                         print(
                                             "[IsaacLabServer] Battery drop detector "
@@ -800,8 +1163,23 @@ def main():
                                         "gripper_closed": gripper_closed,
                                         "detector_armed": battery_drop_detector.armed,
                                         "peak_height": battery_drop_detector.peak_height,
+                                        "raw_gripper_action": raw_gripper_action,
+                                        "gripper_open_commanded": gripper_open_commanded,
+                                        "placement_region_reached": placement_region_reached,
+                                        "release_started": battery_drop_detector.release_started,
+                                        "drop_suppression_reason": suppression,
                                     }
                                     if battery_dropped_flag:
+                                        # The server owns this action boundary. Open
+                                        # before returning, so no old VLA action can
+                                        # close the gripper during release.
+                                        release = open_battery_gripper(_env)
+                                        battery_drop_details["gripper_open"] = release["gripper_open"]
+                                        battery_drop_details["gripper_open_error"] = release.get(
+                                            "gripper_open_error", ""
+                                        )
+                                        current_obs = _env.observation_manager.compute()
+                                        _env.obs_buf = current_obs
                                         print(
                                             "[IsaacLabServer] Battery drop detected; "
                                             f"preserving scene for local re-grasp: {battery_drop_details}"
@@ -850,6 +1228,10 @@ def main():
 
                     elif cmd == "reset_battery_drop_detector":
                         try:
+                            if "PixelSAC" in cli_args.task:
+                                from isaaclab_tasks.manager_based.manipulation.move_battery.mdp.pixelsac_terminations import reset_pixelsac_episode_state
+
+                                reset_pixelsac_episode_state(_env)
                             if not battery_drop_detector.enabled:
                                 battery_drop_detector.reset(0.0, active=False)
                                 send_message(
@@ -877,6 +1259,7 @@ def main():
                             )
 
                     elif cmd == "inject_battery_drop":
+                        drop_result = None
                         try:
                             if not battery_drop_detector.active:
                                 raise RuntimeError(
@@ -907,32 +1290,15 @@ def main():
                                     )
                                 )
                             )
-                            battery = _env.scene["battery"]
-                            env_ids = torch.arange(
-                                _env.num_envs,
-                                device=_env.device,
-                                dtype=torch.long,
+                            drop_result = release_gripper_and_drop_battery(
+                                _env,
+                                z_offset=z_offset,
+                                downward_velocity=downward_velocity,
                             )
-                            old_pos = battery.data.root_pos_w.clone()
-                            target_pos = old_pos.clone()
-                            target_pos[:, 2] -= z_offset
-                            target_pose = torch.cat(
-                                (target_pos, battery.data.root_quat_w.clone()), dim=-1
-                            )
-                            target_velocity = torch.zeros(
-                                (_env.num_envs, 6),
-                                device=_env.device,
-                                dtype=target_pos.dtype,
-                            )
-                            target_velocity[:, 2] = downward_velocity
-                            battery.write_root_pose_to_sim(
-                                target_pose, env_ids=env_ids
-                            )
-                            battery.write_root_velocity_to_sim(
-                                target_velocity, env_ids=env_ids
-                            )
-                            if hasattr(_env.sim, "forward"):
-                                _env.sim.forward()
+                            # A partially applied release must also discard the
+                            # preceding close action and interrupted VLA chunk.
+                            latest_action = torch.zeros_like(latest_action)
+                            latest_action[:, -1] = 1.0
                             _env.sim.render(mode=_env.sim.RenderMode.FULL_RENDERING)
                             current_obs = _env.observation_manager.compute()
                             _env.obs_buf = current_obs
@@ -942,25 +1308,21 @@ def main():
                             print(
                                 "[IsaacLabServer] Artificial battery drop injected; "
                                 f"z_offset={z_offset:.4f}, "
-                                f"downward_velocity={downward_velocity:.4f}"
+                                f"downward_velocity={downward_velocity:.4f}, "
+                                f"gripper_open={drop_result['gripper_open']}"
                             )
-                            send_message(
-                                client_sock,
-                                {
-                                    "success": True,
-                                    "old_position": old_pos.detach().cpu().tolist(),
-                                    "new_position": target_pos.detach().cpu().tolist(),
-                                    "z_offset": z_offset,
-                                    "downward_velocity": downward_velocity,
-                                },
-                            )
+                            send_message(client_sock, drop_result)
                         except Exception as e:
-                            # Do not leave a forced failure pending if scene mutation
-                            # failed after the detector accepted the request.
-                            battery_drop_detector.force_drop_pending = False
-                            send_message(
-                                client_sock, {"success": False, "error": str(e)}
-                            )
+                            if drop_result is not None:
+                                # Release already started.  Observation/render
+                                # failures must not resume the old action block.
+                                drop_result["observation_error"] = str(e)
+                                send_message(client_sock, drop_result)
+                            else:
+                                battery_drop_detector.force_drop_pending = False
+                                send_message(
+                                    client_sock, {"success": False, "error": str(e)}
+                                )
 
                     elif cmd == "wait_battery_stable":
                         # Advance physics while holding the robot at its exact
@@ -1139,6 +1501,18 @@ def main():
                                 client_sock, {"success": False, "error": str(e)}
                             )
 
+                    elif cmd == "prepare_battery_test_scene":
+                        try:
+                            battery_drop_detector.reset(0.0, active=False)
+                            current_obs, result = prepare_battery_test_scene(
+                                _env, float(command_data["box_joint_pos"])
+                            )
+                            shm_manager.write_observation(_prepare_observation(current_obs))
+                            print(f"[IsaacLabServer] Battery test scene restored and cameras refreshed: {result}")
+                            send_message(client_sock, result)
+                        except Exception as e:
+                            send_message(client_sock, {"success": False, "error": str(e)})
+
                     elif cmd == "reset_env":
                         # Reset environment
                         # 可选：设置测试场景（用于 visual test 环境）
@@ -1213,6 +1587,12 @@ def main():
                                 raise KeyError(f"Object '{box_name}' not found")
                             box = _env.scene[box_name]
                             joint_indices, _ = box.find_joints("boxjoint")
+                            if command_data.get("reset_root_pose", False):
+                                reset_battery_box_root(_env)
+                                print(
+                                    "[IsaacLabServer] Restored battery box startup world root pose: "
+                                    f"{_env._battery_box_initial_root_pose_w.cpu().tolist()}"
+                                )
                             env_ids = torch.arange(_env.num_envs, device=_env.device, dtype=torch.long)
                             joint_pos = torch.full(
                                 (len(env_ids), len(joint_indices)),
@@ -1231,16 +1611,17 @@ def main():
                                 env_ids=env_ids,
                             )
                             box.write_data_to_sim()
-                            if hasattr(_env.sim, "forward"):
+                            result = {"success": True, "box_name": box_name,
+                                      "target_joint_pos": target_joint_pos}
+                            if "battery" in _env.scene.keys():
+                                current_obs = refresh_battery_observation(_env)
+                            else:
                                 _env.sim.forward()
-                            _env.sim.render(mode=_env.sim.RenderMode.FULL_RENDERING)
-                            current_obs = _env.observation_manager.compute()
-                            _env.obs_buf = current_obs
+                                _env.sim.render(mode=_env.sim.RenderMode.FULL_RENDERING)
+                                current_obs = _env.observation_manager.compute()
+                                _env.obs_buf = current_obs
                             shm_manager.write_observation(_prepare_observation(current_obs))
-                            send_message(
-                                client_sock,
-                                {"success": True, "box_name": box_name, "target_joint_pos": target_joint_pos},
-                            )
+                            send_message(client_sock, result)
                         except Exception as e:
                             send_message(client_sock, {"success": False, "error": str(e)})
 

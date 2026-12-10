@@ -68,6 +68,7 @@ class SkillExecutorClient:
         self.execution_thread: Optional[threading.Thread] = None
         self.is_executing = False
         self.execution_lock = threading.Lock()
+        self._battery_drop_request: Optional[Dict[str, Any]] = None
         self.skill_step_interval = 0.0001  # 50 Hz (20ms)
 
         # Alice is only present in the original toolbox/wrench scene. Battery
@@ -179,7 +180,12 @@ class SkillExecutorClient:
                 self.env_proxy._last_step_info = {}
                 
                 # Create skill instance (passes env_proxy as 'env')
-                self.current_skill = skill_def.function(policy_device, **parameters)
+                init_parameters = dict(parameters)
+                if skill_name in ("open_battery_box", "assemble_battery"):
+                    from copy import deepcopy
+
+                    init_parameters["_skill_config"] = deepcopy(self.config.get("skills", {}).get(skill_name, {}))
+                self.current_skill = skill_def.function(policy_device, **init_parameters)
 
                 # Initialize skill with env_proxy (skills see it as regular env)
                 obs_dict = (
@@ -314,6 +320,76 @@ class SkillExecutorClient:
         """Check if a skill is currently running."""
         return self.status == SkillStatus.RUNNING
 
+    def inject_battery_drop(
+        self,
+        z_offset: Optional[float] = None,
+        downward_velocity: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Release the battery between actions, discarding the current VLA chunk."""
+        request = {
+            "z_offset": z_offset,
+            "downward_velocity": downward_velocity,
+            "completed": threading.Event(),
+        }
+        with self.execution_lock:
+            worker = self.execution_thread
+            if (
+                not self.is_running()
+                or self.current_skill_name != "assemble_battery"
+                or not self.is_executing
+                or worker is None
+                or not worker.is_alive()
+            ):
+                raise RuntimeError("Battery drops require a running assemble_battery skill")
+            if self._battery_drop_request is not None:
+                raise RuntimeError("A battery drop is already pending")
+            self._battery_drop_request = request
+
+        # The worker owns action dispatch. Let any in-flight action/inference
+        # finish, then perform the release before another VLA action is applied.
+        while not request["completed"].wait(0.05):
+            if not worker.is_alive():
+                with self.execution_lock:
+                    if self._battery_drop_request is request:
+                        self._battery_drop_request = None
+                raise RuntimeError("Skill execution stopped before the battery drop")
+        if "error" in request:
+            raise RuntimeError(str(request["error"])) from request["error"]
+        # Finish cleanup before the existing lifecycle starts the retry worker.
+        worker.join()
+        return request["response"]
+
+    def _handle_pending_battery_drop(self) -> bool:
+        """Called only by the execution worker at an action boundary."""
+        with self.execution_lock:
+            request = self._battery_drop_request
+            self._battery_drop_request = None
+        if request is None:
+            return False
+        try:
+            response = self.env_proxy.inject_battery_drop(
+                z_offset=request["z_offset"],
+                downward_velocity=request["downward_velocity"],
+            )
+        except Exception as exc:
+            # A rejected drop (for example, before lift) leaves the skill running.
+            request["error"] = exc
+            request["completed"].set()
+            return False
+
+        with self.execution_lock:
+            self.status = SkillStatus.FAILED
+            self.is_executing = False
+            prefix = (
+                "battery_dropped_preserve_scene"
+                if response.get("gripper_open", True)
+                else "battery_drop_gripper_open_failed"
+            )
+            self.status_info = f"{prefix}: {response}"
+        request["response"] = response
+        request["completed"].set()
+        return True
+
     def terminate_current_skill(
         self, skill_status: SkillStatus = SkillStatus.INTERRUPTED, status_info: str = ""
     ):
@@ -425,6 +501,8 @@ class SkillExecutorClient:
 
         while self.is_executing and self.status == SkillStatus.RUNNING:
             try:
+                if self._handle_pending_battery_drop():
+                    break
                 # Get current observation from env_proxy
                 obs = (
                     (
@@ -441,6 +519,16 @@ class SkillExecutorClient:
 
                 # Execute one step of the skill (this handles PREACTION and STEPACTION)
                 action, new_status, status_info = self.step(obs_dict)
+
+                # A prediction may have been in flight when /drop_battery was
+                # requested. Discard it before dispatching any of its actions.
+                if self._handle_pending_battery_drop():
+                    break
+
+                # A timeout/stop may arrive while inference is in flight.
+                # Discard that prediction before dispatching any action.
+                if not self.is_executing:
+                    break
 
                 # Check if skill finished
                 if new_status != SkillStatus.RUNNING:
@@ -481,6 +569,8 @@ class SkillExecutorClient:
                             )
 
                         for chunk_id in range(raw_data.shape[1]):
+                            if self._handle_pending_battery_drop():
+                                break
                             chunk_action = raw_data[:, chunk_id, :]
                             action_chunk = ActionType(
                                 data=chunk_action, metadata=action.metadata
@@ -501,10 +591,17 @@ class SkillExecutorClient:
                                     details = info.get("battery_drop_details", {})
                                     with self.execution_lock:
                                         self.status = SkillStatus.FAILED
-                                        self.status_info = (
-                                            "battery_dropped_preserve_scene: "
-                                            f"{details}"
+                                        self.is_executing = False
+                                        prefix = (
+                                            "battery_dropped_preserve_scene"
+                                            if details.get("gripper_open", False)
+                                            else "battery_drop_gripper_open_failed"
                                         )
+                                        self.status_info = f"{prefix}: {details}"
+                                    # raw_data contains the remaining prediction;
+                                    # do not carry any of it into a new attempt.
+                                    action = None
+                                    raw_data = None
                                     self.print(
                                         "[SkillExecutorClient] Battery dropped during "
                                         "assemble_battery; stopping the current action "
@@ -553,6 +650,14 @@ class SkillExecutorClient:
             self.print(f"[SkillExecutorClient] Error during skill cleanup: {e}")
 
         self.is_executing = False
+        with self.execution_lock:
+            request = self._battery_drop_request
+            self._battery_drop_request = None
+        if request is not None:
+            request["error"] = RuntimeError(
+                "Skill execution stopped before the battery drop"
+            )
+            request["completed"].set()
         self.print(
             f"[SkillExecutorClient] Execution loop stopped for skill: {self.current_skill_name}"
         )

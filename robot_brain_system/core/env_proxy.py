@@ -526,15 +526,18 @@ class EnvProxy:
             return (obs.data if obs else None), {}
         return None, {}
 
-    def set_box_joint(self, target_joint_pos: float, box_name: str = "box") -> bool:
+    def set_box_joint(
+        self, target_joint_pos: float, box_name: str = "box", *, reset_root_pose: bool = False
+    ) -> bool:
         """Set the battery toolbox joint state directly on the simulator server."""
-        response = self._simulator._send_command_and_recv(
-            {
-                "command": "set_box_joint",
-                "box_name": box_name,
-                "target_joint_pos": float(target_joint_pos),
-            }
-        )
+        command = {
+            "command": "set_box_joint",
+            "box_name": box_name,
+            "target_joint_pos": float(target_joint_pos),
+        }
+        if reset_root_pose:
+            command["reset_root_pose"] = True
+        response = self._simulator._send_command_and_recv(command)
         if response and response.get("success"):
             self._scene_cache_valid = False
             self.clear_observation_buffer()
@@ -553,6 +556,32 @@ class EnvProxy:
         print(f"[EnvProxy] Failed to reset action manager state: {response}")
         return False
 
+    def prepare_battery_test_scene(self, box_joint_pos: float) -> bool:
+        """Atomically restore startup assets and refresh policy cameras."""
+        response = self._simulator._send_command_and_recv(
+            {"command": "prepare_battery_test_scene", "box_joint_pos": float(box_joint_pos)}
+        )
+        if response and response.get("success"):
+            self._scene_cache_valid = False
+            self.clear_observation_buffer()
+            return True
+        print(f"[EnvProxy] Battery test scene preparation failed: {response}")
+        return False
+
+    def reset_battery_box(self) -> bool:
+        """Restore the battery toolbox root pose and closed lid without resetting the scene."""
+        command = {
+            "command": "set_box_joint", "box_name": "box",
+            "target_joint_pos": 1.57, "reset_root_pose": True,
+        }
+        response = self._simulator._send_command_and_recv(command)
+        if response and response.get("success"):
+            self._scene_cache_valid = False
+            self.clear_observation_buffer()
+            return True
+        print(f"[EnvProxy] Battery box reset failed: {response}")
+        return False
+
     def reset_battery_drop_detector(self) -> bool:
         """Start drop tracking for a new assemble_battery skill run."""
         response = self._simulator._send_command_and_recv(
@@ -568,7 +597,7 @@ class EnvProxy:
         z_offset: Optional[float] = None,
         downward_velocity: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Move the held battery downward without resetting the arm or scene.
+        """Open the gripper and drop the battery while holding the arm pose.
 
         This is a deterministic test hook for the manual-drop recovery flow.
         Natural/manual GUI drops are detected by the same server-side detector

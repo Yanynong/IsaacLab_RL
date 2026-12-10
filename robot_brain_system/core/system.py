@@ -322,6 +322,9 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 self.brain.interrupt_task("No plan generated")  # Reset brain state
                 return False
 
+            if not self._validate_battery_test_plan(plan):
+                return False
+
             # 记录到历史（但不再在 state 中存储 current_task/current_plan 副本）
             self.state.plan_history.append(plan)
 
@@ -669,7 +672,7 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         if not self.reset_simulation(None):
             self.console.log("error", f"[BatteryFlow] Failed to reset simulation for {phase_name}")
             return False
-        if not self.env_proxy.set_box_joint(box_joint_pos):
+        if not self.env_proxy.set_box_joint(box_joint_pos, reset_root_pose=True):
             self.console.log("error", f"[BatteryFlow] Failed to set boxjoint for {phase_name}")
             return False
         self.env_proxy.clear_observation_buffer()
@@ -682,10 +685,14 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         phase_name_after_recovery: str,
         *,
         reset_environment_after_recovery: bool = True,
+        reset_box_after_recovery: bool = False,
+        failure_after_recovery: str = "",
         required: bool = False,
     ) -> bool:
         if not required and not self._is_battery_recovery_enabled():
-            if reset_environment_after_recovery:
+            if reset_box_after_recovery:
+                prepared = self._reset_battery_box_for_retry()
+            elif reset_environment_after_recovery:
                 prepared = self._prepare_battery_phase_environment(
                     box_joint_pos_after_recovery, phase_name_after_recovery
                 )
@@ -720,6 +727,8 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             "box_joint_pos": box_joint_pos_after_recovery,
             "phase_name": phase_name_after_recovery,
             "reset_environment": reset_environment_after_recovery,
+            "reset_box": reset_box_after_recovery,
+            "failure_after_recovery": failure_after_recovery,
         }
         recovery_skill = {
             "name": "recover_battery_home",
@@ -736,6 +745,9 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         obs = self.env_proxy.get_latest_observation()
         obs_dict = obs.data if obs else {}
         self.state.skill_history.append(recovery_skill)
+        if not self._battery_test_skill_started(recovery_skill):
+            self.battery_pending_recovery = None
+            return False
         success, _ = self.skill_executor.initialize_skill(
             "recover_battery_home",
             parameters=parameters,
@@ -777,7 +789,12 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             self.state.error_message = f"recover_battery_home {skill_status_str}"
             return True
 
-        if pending["reset_environment"]:
+        if pending.get("reset_box", False):
+            if not self._reset_battery_box_for_retry():
+                self.state.status = SystemStatus.ERROR
+                self.state.error_message = "Failed to reset battery box after recovery"
+                return True
+        elif pending["reset_environment"]:
             if not self._prepare_battery_phase_environment(
                 pending["box_joint_pos"], pending["phase_name"]
             ):
@@ -800,10 +817,25 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         self.skill_executor.status = SkillStatus.IDLE
         self.skill_executor.status_info = ""
         self.skill_executor._reset_current_skill_state()
+        if pending.get("failure_after_recovery"):
+            reason = pending["failure_after_recovery"]
+            self.state.status = SystemStatus.ERROR
+            self.state.error_message = reason
+            self.brain.interrupt_task(reason)
+            return True
         self.console.log(
             "system",
             f"[BatteryFlow] Physical recovery complete; continuing with {pending['next_skill_name']}.",
         )
+        return True
+
+    def _reset_battery_box_for_retry(self) -> bool:
+        """Reset box placement and close its lid; do not reset the battery or robot."""
+        if not self.env_proxy.reset_battery_box():
+            return False
+        if not self.env_proxy.reset_action_manager_state():
+            return False
+        self.env_proxy.clear_observation_buffer()
         return True
 
     def _handle_battery_flow_result(
@@ -822,8 +854,27 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         skill_name = last_skill.get("name")
         if skill_name not in ("open_battery_box", "assemble_battery"):
             return False
+        test_trial = getattr(self, "_battery_test_trial", None)
+        if test_trial is not None and skill_status in (
+            SkillStatus.COMPLETED, SkillStatus.FAILED, SkillStatus.TIMEOUT, SkillStatus.INTERRUPTED,
+        ):
+            skill_status, skill_status_info = self._battery_test_skill_result(
+                last_skill, skill_status, skill_status_info or ""
+            )
+            skill_status_str = skill_status.value
+            if skill_status == SkillStatus.INTERRUPTED:
+                test_trial["interrupted"] = True
+                self.interrupt_task("Battery test attempt interrupted")
+                return True
         if skill_status not in (SkillStatus.COMPLETED, SkillStatus.FAILED, SkillStatus.TIMEOUT):
             return False
+        budget_reason = self._battery_test_budget_reason(skill_name)
+        if (skill_status_info or "").startswith("battery_drop_gripper_open_failed"):
+            last_skill["result"] = skill_status_str
+            last_skill["status_info"] = skill_status_info
+            self.state.status = SystemStatus.ERROR
+            self.state.error_message = skill_status_info
+            return True
         is_required_open_transition = (
             skill_name == "open_battery_box" and skill_status == SkillStatus.COMPLETED
         )
@@ -838,6 +889,7 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             not is_required_open_transition
             and not is_in_place_drop_retry
             and not self._is_battery_flow_enabled()
+            and test_trial is None
         ):
             return False
 
@@ -852,7 +904,7 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             self.battery_drop_retry_count += 1
             max_drop_retries = int(
                 self.config.get("task", {}).get("battery_drop_max_retries", 0)
-            )
+            ) if test_trial is None else 0
             self.brain.mark_skill_status(skill_index, SkillStatus.FAILED)
             self.console.log(
                 "system",
@@ -860,6 +912,9 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 "battery pose and UR5 pose for in-place re-grasp "
                 f"#{self.battery_drop_retry_count}.",
             )
+            if budget_reason:
+                self._battery_test_abort(budget_reason)
+                return True
             if (
                 max_drop_retries > 0
                 and self.battery_drop_retry_count >= max_drop_retries
@@ -943,8 +998,8 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             self.skill_executor.status = SkillStatus.IDLE
             self.skill_executor.status_info = ""
             self.skill_executor._reset_current_skill_state()
-            self.state.status = SystemStatus.IDLE
             self.brain.interrupt_task("Battery task completed successfully")
+            self.state.status = SystemStatus.IDLE
             return True
 
         if skill_name == "open_battery_box":
@@ -967,15 +1022,31 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
             "system",
             f"[BatteryFlow] {skill_name} {skill_status_str}; recovery+retry #{retry_count}.",
         )
-        if max_retries > 0 and retry_count >= max_retries:
+        if test_trial is not None:
+            max_retries = 0  # A test uses the shared failed-attempt count, including drops.
+        if budget_reason or (max_retries > 0 and retry_count >= max_retries):
             self.console.log(
                 "error",
                 f"[BatteryFlow] {skill_name} reached max retries={max_retries}.",
             )
-            self.state.status = SystemStatus.ERROR
-            self.state.error_message = f"{skill_name} max retries reached"
+            self._start_battery_recovery(
+                retry_skill_name,
+                retry_box_joint,
+                retry_phase,
+                reset_environment_after_recovery=False,
+                reset_box_after_recovery=skill_name == "open_battery_box",
+                failure_after_recovery=budget_reason or f"{skill_name} max retries reached",
+                required=True,
+            )
             return True
-        self._start_battery_recovery(retry_skill_name, retry_box_joint, retry_phase)
+        self._start_battery_recovery(
+            retry_skill_name,
+            retry_box_joint,
+            retry_phase,
+            reset_environment_after_recovery=False,
+            reset_box_after_recovery=skill_name == "open_battery_box",
+            required=True,
+        )
         return True
 
     def _start_next_skill(self):
@@ -1000,6 +1071,9 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 # Get current observation for skill initialization
                 obs = self.env_proxy.get_latest_observation()
                 obs_dict = obs.data if obs else {}
+                if not self._battery_test_skill_started(next_skill_to_run):
+                    return True
+                self.state.skill_history.append(next_skill_to_run)
                 # Initialize skill using skill_executor_client
                 success, obs_dict = self.skill_executor.initialize_skill(
                     skill_name,
@@ -1007,8 +1081,6 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                     policy_device=self.config.get("policy_device", "cuda"),
                     obs_dict=obs_dict,
                 )
-
-                self.state.skill_history.append(next_skill_to_run)
 
                 if success:
                     self.print(
@@ -1020,6 +1092,15 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                     skill_status = self.skill_executor.get_status()
                     status = skill_status.get("status", "")
                     status_info = skill_status.get("status_info", "")
+
+                    if getattr(self, "_battery_test_trial", None) is not None:
+                        # Initialization errors use the same recovery/retry path
+                        # and consume the same budget as execution failures.
+                        self._handle_battery_flow_result(
+                            next_skill_to_run, SkillStatus.FAILED,
+                            SkillStatus.FAILED.value, status_info,
+                        )
+                        return True
 
                     if i < retry_time and status_info:
                         self.print(
@@ -1170,6 +1251,29 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
         """
         处理非运行状态下的技能逻辑：检查上一个技能结果，启动下一个技能。
         """
+        if self.state.skill_history and self.state.skill_history[-1].get("name") in (
+            "open_battery_box", "assemble_battery", "recover_battery_home"
+        ):
+            worker = getattr(self.skill_executor, "execution_thread", None)
+            if worker is not None and worker.is_alive():
+                # Wait for prediction/chunk cleanup before reusing the executor.
+                return
+        if getattr(self, "_battery_test_trial", None) is not None and self.state.skill_history:
+            last_skill = self.state.skill_history[-1]
+            skill_status = last_skill.get("_battery_test_forced_status", skill_status)
+            if skill_status in (SkillStatus.IDLE, SkillStatus.INTERRUPTED) and not last_skill.get("result") and (
+                last_skill.get("name") == "recover_battery_home"
+            ):
+                self._battery_test_abort("Battery recovery ended without confirmed completion")
+                return
+            if skill_status == SkillStatus.IDLE and not last_skill.get("result") and (
+                last_skill.get("name") in self._battery_test_trial["skill_names"]
+            ):
+                self._handle_battery_flow_result(
+                    last_skill, SkillStatus.FAILED, SkillStatus.FAILED.value,
+                    "Skill ended in IDLE without server-confirmed success",
+                )
+                return
         # --- 3b. 检查上一个技能是否刚结束 ---
         if self.state.skill_history and len(self.state.skill_history) > 0:
             last_skill = self.state.skill_history[-1]
@@ -1311,6 +1415,10 @@ class RobotBrainSystem(AutotestMixin, CommandsMixin, SceneMixin):
                 if not self.state.is_running:  # Paused or shutting down
                     continue
 
+                if self.state.status != SystemStatus.EXECUTING:
+                    continue
+
+                self._check_battery_test_skill_timeout()
                 if self.state.status != SystemStatus.EXECUTING:
                     continue
 

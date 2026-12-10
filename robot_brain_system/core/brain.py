@@ -1039,9 +1039,9 @@ class QwenVLBrain:
                 self.FRAME_TOTAL, len(obs_history), self.FRAME_JUMP * self.FRAME_TOTAL
             )
         ):
-            self.print(
-                "[QwenVLBrain] should_monitor: No observation data available for monitoring"
-            )
+            # self.print(
+            #     "[QwenVLBrain] should_monitor: No observation data available for monitoring"
+            # )
             return False
 
         current_time = time.time()
@@ -1683,6 +1683,7 @@ class QwenVLBrain:
             "2. **Logical Order:** Ensure the sequence of skills is logical. For example, interacting with a container must happen before taking an object from it.\n"
             "3. **Follow Skill Instructions:** Pay close attention to the instructions within each skill's description.\n"
             "4. **Battery toolbox task rule:** If the task mentions opening a toolbox/box and grasping or placing a battery, use `open_battery_box` first, then `assemble_battery`. Do not use the wrench/spanner skills (`open_box`, `grasp_spanner`) for battery tasks.\n"
+            "   If the instruction explicitly requests only `open_battery_box` or only `assemble_battery`, plan only that named skill and respect the stated initial open/closed box condition.\n"
             "5. **Plan-time human intervention rule:** Only add `human_intervention` when the task cannot even start with the current scene (key objects/containers absent or unreachable). In that case, make it the first and only step so the system waits for human setup; later skills will be generated after human feedback via replanning.\n\n"
             "**Output Format:**\n"
             "Provide the execution plan as a JSON array. Each object must include:\n"

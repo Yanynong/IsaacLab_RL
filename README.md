@@ -1,3 +1,9 @@
+# Battery PixelSAC integration
+
+本副本已接入 C108 电池共享噪声策略。启动 VLA、运行主项目、验证及回退步骤见
+[接入与运行说明](docs/battery_pixelsac_integration.md)。默认主项目命令仍为
+`python scripts/run_robot_brain_system.py`。
+
 # Robot Brain System 技术文档
 
 ## 项目定位

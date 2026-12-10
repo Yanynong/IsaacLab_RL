@@ -1,0 +1,53 @@
+{
+  "format_version": 1,
+  "proprio_dim": 57,
+  "noise_dim": 7,
+  "noise_horizon": 30,
+  "execute_steps": 15,
+  "noise_bound": 1.5,
+  "image_key": "camera_wrist",
+  "image_size": 64,
+  "source_checkpoint": "/home/yyn/IsaacLab_C108/logs/dsrl_pixel_sac/battery_shared_noise/2026-08-20_10-37-14_seed101/checkpoints/final_000500000.pt",
+  "counts": {
+    "gradient_updates": 500000,
+    "query_transitions": 25495,
+    "low_level_env_steps": 373505,
+    "completed_episodes": 1202,
+    "successful_episodes": 660,
+    "vla_inference_calls": 25495
+  },
+  "proprio_terms": [
+    [
+      "actions",
+      7
+    ],
+    [
+      "joint_pos",
+      14
+    ],
+    [
+      "object",
+      26
+    ],
+    [
+      "eef_pos",
+      3
+    ],
+    [
+      "eef_quat",
+      4
+    ],
+    [
+      "gripper_pos",
+      2
+    ],
+    [
+      "handle_touch",
+      1
+    ]
+  ],
+  "vla_model_path": "/home/yyn/AgiBot-World/go1_air_0417_battery/checkpoint-7000",
+  "vla_stats_path": "/home/yyn/AgiBot-World/go1_air_0417_battery/dataset_stats.json",
+  "training_vla_identity_verified": false,
+  "actor_sha256": "3960cba9dc07c1a4a04c1b7761405a86e547ddcae6e45dc8674f3121d4267db3"
+}

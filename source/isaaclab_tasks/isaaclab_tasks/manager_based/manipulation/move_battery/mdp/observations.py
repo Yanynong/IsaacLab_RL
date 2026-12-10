@@ -285,7 +285,7 @@ def touch_handle(
     env: ManagerBasedRLEnv,
     contact_sensor_cfg: SceneEntityCfg,
     force_threshold: float = 1,
-    time_threshold: float = 1,
+    time_threshold: float = 0.5,
 ) -> torch.Tensor:
     """Check if the button is pressed by the specified robot."""
     contactsensor: ContactSensor = env.scene[contact_sensor_cfg.name]

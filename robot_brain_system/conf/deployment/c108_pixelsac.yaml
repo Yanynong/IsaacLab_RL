@@ -1,0 +1,27 @@
+# @package _global_
+simulator:
+  task: Isaac-Move-Battery-UR5-IK-Rel-PixelSAC
+  num_envs: 1
+  enable_cameras: true
+  device: cuda:0
+
+skills:
+  open_battery_box:
+    host: 127.0.0.1
+    port: 2000
+    request_timeout: 60.0
+    replan_interval: 15
+  assemble_battery:
+    backend: pixelsac_vla
+    host: 127.0.0.1
+    port: 2000
+    request_timeout: 60.0
+    ctrl_freq: 30.0
+    replan_interval: 15
+    max_requests: 80
+    success_item: isaaclab_tasks.manager_based.manipulation.move_battery.mdp.pixelsac_terminations.battery_placed_stable_no_velocity
+    pixelsac:
+      checkpoint: models/battery_pixelsac/actor.pt
+      device: cpu
+      noise_mode: learned
+      alpha: 0.25

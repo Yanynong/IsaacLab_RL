@@ -14,9 +14,14 @@ if TYPE_CHECKING:
     from .system import RobotBrainSystem
 
 from .types import SystemStatus
+from .battery_autotest import (
+    BATTERY_TEST_SCENES,
+    BatteryAutotestMixin,
+    battery_test_summary,
+)
 
 
-class AutotestMixin:
+class AutotestMixin(BatteryAutotestMixin):
     """自动测试功能混入类"""
 
     def _run_autotest(self: "RobotBrainSystem", scene_name: str, num_tests: int):
@@ -24,6 +29,8 @@ class AutotestMixin:
 
         注意：is_autotesting 标志由外层控制，此方法不再修改它
         """
+        if scene_name in BATTERY_TEST_SCENES:
+            return self._run_battery_autotest(scene_name, num_tests)
         # 不再设置 is_autotesting，由调用者控制
         self.autotest_scene = scene_name
         self.autotest_total_count = num_tests
@@ -224,6 +231,18 @@ class AutotestMixin:
             f"成功：{success}, 失败：{failed}, 超时：{timeout}, 错误：{error} - "
             f"成功率：{success_rate:.1f}%",
         )
+        if self.autotest_scene in BATTERY_TEST_SCENES:
+            summary = battery_test_summary(
+                self.autotest_results, BATTERY_TEST_SCENES[self.autotest_scene]
+            )
+            skill_retries = ", ".join(
+                f"{name} 重试 {counts['retry_count']} 次"
+                for name, counts in summary["skills"].items()
+            )
+            self.console.log(
+                "system", f"一次成功：{summary['first_attempt_success']}，"
+                f"失败重试：{summary['retry_count']}；{skill_retries}"
+            )
 
     def _generate_autotest_report(self: "RobotBrainSystem", start_time_overall: float):
         """生成自动测试报告"""
@@ -279,6 +298,27 @@ class AutotestMixin:
                 if r["status"] != "SUCCESS":
                     report += f"  - Test #{r['index']}: {r['status']} - {r['error_message'][:50]}\n"
 
+        battery_summary = {}
+        if self.autotest_scene in BATTERY_TEST_SCENES:
+            battery_summary = battery_test_summary(
+                self.autotest_results, BATTERY_TEST_SCENES[self.autotest_scene]
+            )
+            battery_summary["requested_total"] = self.autotest_total_count
+            battery_summary["interrupted"] = sum(
+                r["status"] == "INTERRUPTED" for r in self.autotest_results
+            )
+            report += (
+                f"\n一次成功次数：{battery_summary['first_attempt_success']}\n"
+                f"失败重试次数：{battery_summary['retry_count']}\n"
+                f"用户中断次数：{battery_summary['interrupted']}\n"
+                "每个技能首次执行后最多重试 3 次；超时计入失败。\n"
+            )
+            for name, counts in battery_summary["skills"].items():
+                report += (
+                    f"  {name}: 重试 {counts['retry_count']} 次，"
+                    f"失败尝试 {counts['failure_count']} 次（超时 {counts['timeout_count']} 次），"
+                    f"一次成功 {counts['first_attempt_success']} 次\n"
+                )
         self.console.show_info_dialog(report, "自动测试报告")
 
         # 保存到文件
@@ -299,6 +339,7 @@ class AutotestMixin:
                     "avg_success_time": avg_success_time,
                     "avg_failed_time": avg_failed_time,
                     "total_time": total_time,
+                    **battery_summary,
                     "results": self.autotest_results,
                 },
                 f,
@@ -313,7 +354,9 @@ class AutotestMixin:
         /autotest <scene_name> <num_tests>
         /autotest all <num_tests>  - 对所有基础场景各测试 num_tests 次
         """
-        if self.is_autotesting:
+        if self.is_autotesting or (
+            self.autotest_thread and self.autotest_thread.is_alive()
+        ):
             self.console.log(
                 "warning", "自动测试正在运行中，请先使用 /stop_autotest 停止"
             )
@@ -326,11 +369,19 @@ class AutotestMixin:
                 "示例：/autotest move_box 100      (基础场景测试)\n"
                 "     /autotest long_sequence 10  (长序列测试，超时 15 分钟)\n"
                 "     /autotest full_task 5       (完整任务测试，超时 15 分钟)\n"
+                "     /autotest open_battery_box 10 (独立开电池箱)\n"
+                "     /autotest assemble_battery 10 (独立抓取电池)\n"
+                "     /autotest battery_full_task 10 (先开箱、后抓取电池)\n"
                 "     /autotest all 50            (对所有基础场景各测试 50 次)",
             )
             return
 
         scene_name = args[0]
+        if scene_name in BATTERY_TEST_SCENES and (
+            self.state.status != SystemStatus.IDLE or self.skill_executor.is_running()
+        ):
+            self.console.log("warning", "请先停止当前任务，再启动电池自动测试")
+            return
         try:
             num_tests = int(args[1])
         except ValueError:
@@ -347,6 +398,7 @@ class AutotestMixin:
         all_testable_scenes = test_scenes_config.get(
             "all_testable_scenes", basic_scenes
         )
+        all_testable_scenes = list(dict.fromkeys([*all_testable_scenes, *BATTERY_TEST_SCENES]))
 
         # 创建独立线程运行 autotest（避免阻塞主线程）
         if scene_name == "all":
@@ -383,8 +435,10 @@ class AutotestMixin:
             self.is_autotesting = True  # 单场景测试也需要设置标志
 
             def _run_single():
-                self._run_autotest(scene_name, num_tests)
-                self.is_autotesting = False  # 完成后重置
+                try:
+                    self._run_autotest(scene_name, num_tests)
+                finally:
+                    self.is_autotesting = False
 
             self.autotest_thread = threading.Thread(target=_run_single, daemon=True)
             self.autotest_thread.start()

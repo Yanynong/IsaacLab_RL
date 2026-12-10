@@ -12,19 +12,20 @@ Core Philosophy:
 __version__ = "1.0.0"
 __author__ = "Robot Brain System Team"
 
-from .core.brain import QwenVLBrain
-from .core.isaac_simulator import IsaacSimulator
-from .core.skill_manager import SkillRegistry, SkillExecutor
-from .core.system import RobotBrainSystem
-from .core.types import (
-    Action,
-    Observation,
-    Task,
-    SkillPlan,
-    SystemStatus,
-    SkillType,
-    ExecutionMode,
-)
+def __getattr__(name):
+    """Keep the public API lazy so actor tools do not initialize Brain or Isaac."""
+    from importlib import import_module
+
+    modules = {
+        "QwenVLBrain": ".core.brain", "IsaacSimulator": ".core.isaac_simulator",
+        "SkillRegistry": ".core.skill_manager", "SkillExecutor": ".core.skill_manager",
+        "RobotBrainSystem": ".core.system",
+    }
+    if name not in __all__:
+        raise AttributeError(name)
+    value = getattr(import_module(modules.get(name, ".core.types"), __name__), name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "QwenVLBrain",

@@ -158,6 +158,10 @@ class CommandsMixin:
    /autotest <scene> <N>  - 对指定场景进行 N 次自动化测试
                             示例：/autotest move_box 100
    /autotest all <N>      - 对所有基础场景各测试 N 次
+   /autotest open_battery_box <N> - 独立测试开电池箱
+   /autotest assemble_battery <N> - 独立测试抓取电池（含放置）
+   /autotest battery_full_task <N> - 先开电池箱，后抓取电池
+                            每个技能最多重试 3 次，超时也计入失败
    /stop_autotest         - 停止正在运行的自动测试
 
  环境控制：
@@ -165,7 +169,7 @@ class CommandsMixin:
    /reset_box [mode]   - 重置箱子位置 (normal/far)
    /reset_spanner      - 重置扳手位置
    /drop_battery [dz] [vz]
-                       - assemble_battery 抬升阶段人为制造电池掉落
+                       - assemble_battery 抬升阶段停止 VLA、张爪并制造电池掉落
                          dz 默认 0.12m，vz 默认 -0.50m/s
 
  其他：
@@ -225,14 +229,21 @@ class CommandsMixin:
             try:
                 z_offset = float(args[0]) if len(args) >= 1 else None
                 downward_velocity = float(args[1]) if len(args) >= 2 else None
-                response = self.env_proxy.inject_battery_drop(
+                response = self.skill_executor.inject_battery_drop(
                     z_offset=z_offset,
                     downward_velocity=downward_velocity,
                 )
+                if not response.get("gripper_open", True):
+                    self.console.log(
+                        "error",
+                        "Battery drop injected, but the gripper did not finish "
+                        f"opening. The old VLA chunk was stopped. Details: {response}",
+                    )
+                    return
                 self.console.log(
                     "system",
-                    "Artificial battery drop injected. The drop detector will "
-                    "stop the current action chunk and retry assemble_battery "
+                    "Stopped the current VLA action chunk, opened the gripper, "
+                    "and injected the battery drop. Will retry assemble_battery "
                     "without resetting the robot or battery pose. "
                     f"Details: {response}",
                 )
@@ -267,6 +278,8 @@ class CommandsMixin:
             # 停止自动测试
             if self.is_autotesting:
                 self.is_autotesting = False
+                if getattr(self, "_battery_autotest_active", False):
+                    self.interrupt_task("Battery autotest stopped")
                 self.console.log("system", "正在停止自动测试...")
             else:
                 self.console.log("info", "当前没有运行中的自动测试")

@@ -1,0 +1,133 @@
+--- a/evaluate/deploy.py
++++ b/evaluate/deploy.py
+@@ -7,7 +7,7 @@
+ 
+ import msgpack
+ import msgpack_numpy as msgnp
+-from fastapi import Response
++from fastapi import HTTPException, Response
+ import draccus
+ import json_numpy
+ import numpy as np
+@@ -149,6 +149,9 @@
+ 
+         self.go1 = GO1Model.from_pretrained(model_path, config=self.config)
+         self.go1.to(torch.bfloat16).to(self.device)
++        self.go1.eval()
++        self.model_path = str(Path(model_path).resolve())
++        self.data_stats_path = str(Path(data_stats_path).resolve()) if data_stats_path else None
+ 
+         self.img_transform = build_transform(
+             is_train=False,
+@@ -192,7 +195,11 @@
+ 
+         start_time = time.time()
+         device = self.device
+-        with torch.no_grad():
++        if "seed" in inputs:
++            torch.manual_seed(inputs["seed"])
++            if torch.cuda.is_available():
++                torch.cuda.manual_seed_all(inputs["seed"])
++        with torch.inference_mode():
+             action = self.go1(
+                 pixel_values=pixel_values.to(dtype=torch.bfloat16, device=device),
+                 input_ids=input_ids.to(device).unsqueeze(0),
+@@ -200,9 +207,8 @@
+                 position_ids=position_ids.to(device).unsqueeze(0),
+                 image_flags=image_flags.to(device),
+                 state=state.to(dtype=torch.bfloat16, device=device).unsqueeze(0),
+-                ctrl_freqs=ctrl_freqs.to(dtype=torch.bfloat16, device=device).unsqueeze(
+-                    0
+-                ),
++                ctrl_freqs=ctrl_freqs.to(dtype=torch.bfloat16, device=device).unsqueeze(0),
++                initial_noisy_action=inputs.get("initial_noisy_action"),
+             )
+         print(f"Model inference time: {(time.time() - start_time) * 1000:.3f} ms")
+         outputs = action[1][0].float().cpu()
+@@ -240,6 +246,15 @@
+ 
+         inputs["state"] = torch.from_numpy(payload["state"].copy())
+         inputs["ctrl_freqs"] = torch.from_numpy(payload["ctrl_freqs"].copy())
++        if inputs["state"].shape != (1, 14) or not torch.isfinite(inputs["state"]).all():
++            raise ValueError("Battery VLA state must be finite [1,14]")
++        if "initial_noisy_action" in payload:
++            noise = torch.as_tensor(payload["initial_noisy_action"], dtype=torch.float32)
++            if tuple(noise.shape) != (1, 30, 7) or not torch.isfinite(noise).all():
++                raise ValueError("initial_noisy_action must be finite [1,30,7]")
++            inputs["initial_noisy_action"] = noise
++        if "seed" in payload:
++            inputs["seed"] = int(payload["seed"])
+ 
+         return self.predict_action(inputs)
+ 
+@@ -258,6 +273,17 @@
+     def run(self, host: str = "0.0.0.0", port: int = 8000) -> None:
+         self.app = FastAPI()
+ 
++        @self.app.get("/capabilities")
++        async def capabilities():
++            import hashlib
++            return {
++                "initial_noisy_action": True, "noise_shape": [1, 30, 7],
++                "state_dim": 14, "action_dim": 7, "transport": "msgpack",
++                "model_path": self.model.model_path,
++                "stats_sha256": hashlib.sha256(Path(self.model.data_stats_path).read_bytes()).hexdigest()
++                    if self.model.data_stats_path else None,
++            }
++
+         # @self.app.exception_handler(Exception)
+         # async def global_exception_handler(request: Request, exc: Exception):
+         #     import traceback
+@@ -299,6 +325,8 @@
+                     content=packed_response, media_type="application/msgpack"
+                 )
+ 
++            except (ValueError, TypeError, KeyError) as e:
++                raise HTTPException(status_code=422, detail=str(e)) from e
+             except Exception as e:
+                 import traceback
+ 
+--- a/go1/internvl/model/go1/modeling_go1.py
++++ b/go1/internvl/model/go1/modeling_go1.py
+@@ -422,15 +422,20 @@
+         vlm_key_values_downsample: torch.FloatTensor,
+         attention_mask: torch.Tensor,
+         ctrl_freqs: int = 30,
++        initial_noisy_action: Optional[torch.Tensor] = None,
+     ):
+         state_traj = self.state_adaptor(state)  # (B, 1, C)
+         device, dtype = state_traj.device, state_traj.dtype
+         # Sample noise that we'll add to the actions
+-        noisy_action = torch.randn(
+-            size=(state_traj.shape[0], self.action_chunk_size, self.action_dim),
+-            device=device,
+-            dtype=dtype,
+-        )
++        expected_shape = (state_traj.shape[0], self.action_chunk_size, self.action_dim)
++        if initial_noisy_action is None:
++            noisy_action = torch.randn(size=expected_shape, device=device, dtype=dtype)
++        else:
++            if tuple(initial_noisy_action.shape) != expected_shape:
++                raise ValueError(f"initial_noisy_action must be {expected_shape}")
++            if not torch.isfinite(initial_noisy_action).all():
++                raise ValueError("initial_noisy_action must be finite")
++            noisy_action = initial_noisy_action.to(device=device, dtype=dtype).clone()
+         # Set step values
+         self.noise_scheduler_sample.set_timesteps(self.num_inference_timesteps)
+ 
+@@ -523,6 +528,7 @@
+         action_gts: torch.Tensor = None,
+         return_dict: Optional[bool] = None,
+         labels: Optional[torch.LongTensor] = None,
++        initial_noisy_action: Optional[torch.Tensor] = None,
+         **kwargs,
+     ) -> Union[Tuple, ActionModelOutputWithPast]:
+         vlm_outputs = self.common_process(
+@@ -632,6 +638,7 @@
+                 vlm_key_values_downsample,
+                 attention_mask,
+                 ctrl_freqs,
++                initial_noisy_action=initial_noisy_action,
+             )
+ 
+         loss = action_loss

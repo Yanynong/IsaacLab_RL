@@ -104,6 +104,9 @@ class SceneMixin:
    /autotest long_sequence 5  - 长序列测试 5 次
    /autotest full_task 3      - 完整任务测试 3 次
    /autotest all 10           - 所有基础场景各 10 次
+   /autotest open_battery_box 10 - 独立开电池箱，最多重试 3 次
+   /autotest assemble_battery 10 - 独立抓取电池，最多重试 3 次
+   /autotest battery_full_task 10 - 先开箱、后抓电池，各最多重试 3 次
 
  其他命令：
    /rerandom            - 重新随机化当前场景

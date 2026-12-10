@@ -1,0 +1,7 @@
+# @package _global_
+simulator:
+  task: Isaac-Move-Battery-UR5-IK-Rel
+skills:
+  assemble_battery:
+    backend: vla
+    success_item: battery_stacked
